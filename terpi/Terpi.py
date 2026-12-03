@@ -26,7 +26,7 @@ from zipfile import ZipFile
 
 import psutil
 from ctypes import wintypes
-from vosk import Model, KaldiRecognizer
+from vosk import Model, KaldiRecognizer, SpkModel
 
 try:
     from vosk import EndpointerMode
@@ -168,7 +168,7 @@ WM_HOTKEY =0x0312
 WM_QUIT = 0x0012
 MOD_NOREPEAT = 0x4000
 
-VERSION_TERPI = "1.2.0-j4three6.3"
+VERSION_TERPI = "1.2.0-j4three6.4"
 LICENCIA_TERPI = "GPL-3.0"
 
 URL_GITHUB = "https://github.com/fizzyrox00-art/transcriptor-for-terps"
@@ -340,10 +340,16 @@ _config_visual = {
     "perfil_vosk": "ligero",
     "silencio_turno_seg": 5,
     "interlineado_px": None,
+    "espacio_traduccion_px": 0,
+    "espacio_cambio_idioma_px": 0,
+    "espacio_mismo_idioma_px": 0,
     "colores_por_bloque": False,
+    "cantidad_tonos_bloque": 3,
     "color_fondo_seleccion": None,
     "color_texto_seleccion": None,
     "deteccion_automatica_idioma": True,
+    "detectar_cambio_de_voz": True,
+    "metodo_voz": "cambio",
 }
 
 
@@ -620,6 +626,20 @@ _inicio_turno = None
 _inicio_candidato = None
 _ultima_voz = None
 _buffer_recuperacion = deque()
+_modelo_voz = None
+_muestra_voz = bytearray()
+_audio_sin_confirmar = deque(maxlen=22)
+_referencia_voz = None
+_sondeo_voz_pendiente = False
+METODOS_VOZ = {"cambio": "Cambio de voz", "recurrentes": "Voces recurrentes",
+               "diarizacion": "Diarización en directo"}
+_perfiles_voz = []
+_diario_voz = deque(maxlen=128)
+_hablante_voz = None
+_posible_hablante = None
+_idioma_vocal_validado = None
+_idioma_vocal_sugerido = None
+_cortar_por_hablante = False
 _audio_previo = deque(maxlen=3)
 _bytes_recuperacion = 0
 _muestras_voz_candidata = 0
@@ -674,6 +694,11 @@ def _normalizar_palabra(p):
     return p.strip(".,?!;:\"-—–()[]{}«»“”‘’¿¡").lower()
 
 def iniciar_turno_provisional(inicio):
+    global _idioma_vocal_sugerido, _cortar_por_hablante
+    _idioma_vocal_sugerido = None
+    _cortar_por_hablante = False
+    _muestra_voz.clear()
+    _audio_sin_confirmar.clear()
     global _inicio_candidato, _muestras_voz_candidata, _muestras_voz_analizada, _voto_idioma
     global _turno_en_validacion
     global _buffer_idioma
@@ -1003,7 +1028,22 @@ def _marca_entrada(entrada, tipo):
 
 
 def _tag_bloque(entrada, tipo):
-    return f"tono_{entrada['etiqueta']}_{tipo}_{entrada['bloque']}"
+    indice = entrada["bloque"] % _cantidad_tonos_bloque()
+    return f"tono_{entrada['etiqueta']}_{tipo}_{indice}"
+
+
+def _marcar_espacio_bloque(panel, entrada, tipo, visible=True):
+    modo = _modo_vista()
+    if tipo == "traduccion" and modo != "separadas" and visible:
+        tag = "espacio_traduccion"
+    elif tipo == "original" and modo == "unica" and entrada["cambio_idioma"]:
+        tag = "espacio_cambio_idioma"
+    elif modo != "unica" and entrada["bloque"] > 0 and visible:
+        tag = "espacio_mismo_idioma"
+    else:
+        return
+    inicio, _ = panel.tag_ranges(_marca_entrada(entrada, tipo))
+    panel.tag_add(tag, inicio, f"{inicio}+1c")
 
 
 def _insertar_entrada(panel, entrada):
@@ -1012,11 +1052,13 @@ def _insertar_entrada(panel, entrada):
         panel.insert("end-1c", _texto_original(entrada) + "\n",
                      (entrada["etiqueta"], _marca_entrada(entrada, "original"),
                       _tag_bloque(entrada, "original")))
+        _marcar_espacio_bloque(panel, entrada, "original")
     if panel is _panel_traduccion(idioma):
         trad = _texto_traducido(entrada)
         estilo = "traduccion" if trad else "pendiente"
         panel.insert("end-1c", trad + "\n",
                      (estilo, _marca_entrada(entrada, "traduccion"), _tag_bloque(entrada, "traduccion")))
+        _marcar_espacio_bloque(panel, entrada, "traduccion", bool(trad))
 
 
 def _actualizar_linea(panel, entrada, tipo, contenido, estilo):
@@ -1031,6 +1073,7 @@ def _actualizar_linea(panel, entrada, tipo, contenido, estilo):
         panel.tag_remove(formato, inicio, f"{inicio}+1c")
     panel.tag_add(estilo, inicio, f"{inicio}+1c")
     panel.insert(inicio, contenido, (estilo, marca, _tag_bloque(entrada, tipo)))
+    _marcar_espacio_bloque(panel, entrada, tipo, bool(contenido))
 
 
 def _renderizar_todo():
@@ -1076,9 +1119,10 @@ def actualizar_texto_parcial():
 def mostrar_final(contenido, inicio=None):
     etiqueta = _etiqueta_idioma(IDIOMA)
     bloque = _bloques_por_idioma.get(IDIOMA, 0)
-    _bloques_por_idioma[IDIOMA] = (bloque + 1) % 3
+    _bloques_por_idioma[IDIOMA] = bloque + 1
     entrada = {
         "bloque": bloque,
+        "cambio_idioma": bool(historial and historial[-1]["idioma_origen"] != IDIOMA),
         "original": contenido,
         "etiqueta": etiqueta,
         "hora": (inicio or datetime.now()).strftime("%H:%M:%S"),
@@ -1276,44 +1320,44 @@ def _entrada_al_pulsar(event):
 
 
 def _enlazar_edicion_por_doble_clic(panel):
-    origen = None
+    primer_clic = None
     candidato = None
+    intervalo = ctypes.windll.user32.GetDoubleClickTime()
 
-    def posicion(event):
-        return event.x_root, event.y_root
+    def dentro_de_tolerancia(event, origen):
+        return (event.x_root - origen[0]) ** 2 + (event.y_root - origen[1]) ** 2 <= 5 ** 2
 
-    def primer_clic(event):
-        nonlocal origen, candidato
-        origen, candidato = posicion(event), None
-
-    def segundo_clic(event):
-        nonlocal origen, candidato
-        if origen == posicion(event):
-            candidato, _ = _entrada_al_pulsar(event)
-        origen = None
-        if candidato is not None:
-            origen = posicion(event)
+    def pulsar(event):
+        nonlocal primer_clic, candidato
+        entrada, _ = _entrada_al_pulsar(event)
+        if (primer_clic is not None and entrada is not None
+                and entrada is primer_clic[3]
+                and (event.time - primer_clic[2]) % (2 ** 32) <= intervalo
+                and dentro_de_tolerancia(event, primer_clic)):
+            candidato = entrada
+        else:
+            primer_clic = (event.x_root, event.y_root, event.time, entrada)
+            candidato = None
 
     def cancelar_si_se_movio(event):
-        nonlocal origen, candidato
-        if origen != posicion(event):
-            origen = candidato = None
+        nonlocal primer_clic, candidato
+        if primer_clic is not None and not dentro_de_tolerancia(event, primer_clic):
+            primer_clic = candidato = None
 
     def soltar(event):
-        nonlocal origen, candidato
-        if candidato is None:
-            return
-        esperado, punto = candidato, origen
-        origen = candidato = None
-        if posicion(event) == punto:
+        nonlocal primer_clic, candidato
+        cancelar_si_se_movio(event)
+        if candidato is not None:
+            esperado = candidato
+            primer_clic = candidato = None
             entrada, indice = _entrada_al_pulsar(event)
             if entrada is esperado:
                 panel.tag_remove("sel", "1.0", "end")
                 _abrir_editor(entrada, indice)
                 return "break"
 
-    panel.bind("<ButtonPress-1>", primer_clic)
-    panel.bind("<Double-ButtonPress-1>", segundo_clic)
+    panel.bind("<ButtonPress-1>", pulsar)
+    panel.bind("<Double-ButtonPress-1>", pulsar)
     panel.bind("<Motion>", cancelar_si_se_movio)
     panel.bind("<ButtonRelease-1>", soltar)
 
@@ -1359,7 +1403,15 @@ def _publicar_turno():
         mostrar_final(contenido, _inicio_turno)
 
 
+def _reiniciar_sondeo_voz():
+    global _referencia_voz, _posible_hablante, _idioma_vocal_validado
+    _referencia_voz = _posible_hablante = _idioma_vocal_validado = None
+    _muestra_voz.clear()
+    _audio_sin_confirmar.clear()
+
+
 def _reiniciar_turno():
+    _reiniciar_sondeo_voz()
     global _inicio_turno, _inicio_candidato, _ultima_voz, _ultimo_parcial
     global _turno_en_validacion, _en_intervencion, _muestras_silencio
     global _generacion_clasificador, _buffer_idioma
@@ -1587,19 +1639,24 @@ def _tarea_clasificar_idioma(audio_np, generacion):
 
 
 def gestionar_resultado_clasificacion(idioma, confianza):
-    global _voto_idioma
+    global _voto_idioma, _idioma_vocal_validado, _inicio_turno
     if not _turno_en_validacion:
         return
     if idioma not in ("en", "es") or confianza < VL_CONFIANZA_MINIMA:
         _voto_idioma = None
         return
-    confirmado = confianza >= VL_CONFIANZA_ALTA or _voto_idioma == idioma
+    confirmado = (confianza >= VL_CONFIANZA_ALTA or _voto_idioma == idioma
+                  or (_metodo_voz() == "recurrentes" and _idioma_vocal_sugerido == idioma))
     _voto_idioma = idioma
     if not confirmado:
         return
 
+    _idioma_vocal_validado = idioma
     nuevo_idioma = "INGLÉS" if idioma == "en" else "ESPAÑOL"
     if nuevo_idioma == IDIOMA:
+        if _cortar_por_hablante and _inicio_candidato is not None:
+            _publicar_turno()
+            _inicio_turno = _inicio_candidato
         confirmar_turno_provisional()
     else:
         corregir_idioma_automatico(nuevo_idioma)
@@ -1691,6 +1748,7 @@ def limpiar_audio_recuperacion():
     _bytes_recuperacion = 0
 
 def establecer_deteccion_automatica(activo):
+    _reiniciar_sondeo_voz()
     global _generacion_clasificador
     global _buffer_idioma, _buffer_vad
     global _ultimo_intento_clasificar
@@ -1720,6 +1778,7 @@ def procesar_bloque_vosk(rec, data):
     global _ultimo_parcial
 
     if rec.AcceptWaveform(data):
+        _audio_sin_confirmar.clear()
         resultado = json.loads(rec.Result())
         texto_final = resultado.get("text", "").strip()
         _ultimo_parcial = ""
@@ -1774,6 +1833,154 @@ def _procesar_voz(data, modo_auto):
                 _en_intervencion = False
 
 
+def _vector_voz(audio, sr, modelo):
+    rec = KaldiRecognizer(modelo, sr, _modelo_voz)
+    rec.AcceptWaveform(audio)
+    resultado = json.loads(rec.FinalResult())
+    vector = np.asarray(resultado.get("spk", []), dtype=np.float32)
+    norma = np.linalg.norm(vector)
+    return vector / norma if norma > 0 and resultado.get("spk_frames", 0) >= 30 else None
+
+
+def _sondear_voz(audio, sr, modelo, generacion, metodo):
+    vector = None
+    try:
+        vector = _vector_voz(audio, sr, modelo)
+    except Exception:
+        log.exception("Error obteniendo la señal de cambio de voz")
+    finally:
+        cola_ui.put(("resultado_voz", generacion, vector, metodo))
+
+
+def _registrar_audio_para_sondeo(data):
+    global _sondeo_voz_pendiente
+    if not _en_intervencion or _turno_en_validacion:
+        _muestra_voz.clear()
+        return
+    _audio_sin_confirmar.append((datetime.now(), data))
+    tamaño = int(SR_ACTUAL * 2 * 2)
+    _muestra_voz.extend(data)
+    if len(_muestra_voz) >= tamaño:
+        if _sondeo_voz_pendiente or _clasificando_idioma:
+            del _muestra_voz[:-tamaño]
+        else:
+            _sondeo_voz_pendiente = True
+            _executor_voxlingua.submit(_sondear_voz, bytes(_muestra_voz), SR_ACTUAL,
+                                      _modelos[IDIOMA], _generacion_clasificador, _metodo_voz())
+            _muestra_voz.clear()
+
+
+def _metodo_voz():
+    metodo = _config_visual["metodo_voz"]
+    return metodo if metodo in METODOS_VOZ else "cambio"
+
+
+def _seleccionar_metodo_voz(metodo):
+    global _hablante_voz, _idioma_vocal_sugerido, _cortar_por_hablante
+    if metodo == _metodo_voz():
+        return
+    _config_visual["metodo_voz"] = metodo
+    _reiniciar_sondeo_voz()
+    _perfiles_voz.clear()
+    _diario_voz.clear()
+    _hablante_voz = _idioma_vocal_sugerido = None
+    _cortar_por_hablante = False
+    guardar_configuracion()
+
+
+def _perfil_mas_cercano(vector):
+    similitudes = [float(np.dot(perfil["vector"], vector)) for perfil in _perfiles_voz]
+    if not similitudes:
+        return None, 0.0
+    indice = max(range(len(similitudes)), key=similitudes.__getitem__)
+    return indice, similitudes[indice]
+
+
+def _agregar_perfil(vector, idioma=None):
+    if len(_perfiles_voz) >= 16:
+        return None
+    _perfiles_voz.append({"vector": vector, "idioma": idioma})
+    return len(_perfiles_voz) - 1
+
+
+def _sugerir_idioma_por_voz(vector, cambio):
+    indice, similitud = _perfil_mas_cercano(vector)
+    if cambio:
+        return _perfiles_voz[indice]["idioma"] if similitud >= 0.72 else None
+    idioma = _idioma_vocal_validado
+    if idioma is not None:
+        if similitud >= 0.72:
+            perfil = _perfiles_voz[indice]
+            if perfil["idioma"] != idioma:
+                perfil["idioma"] = None
+        elif similitud < 0.55:
+            _agregar_perfil(vector, idioma)
+    return None
+
+
+def _diarizar_voz(vector):
+    global _hablante_voz, _posible_hablante
+    indice, similitud = _perfil_mas_cercano(vector)
+    if _hablante_voz is None:
+        if similitud < 0.70:
+            indice = _agregar_perfil(vector)
+        _hablante_voz = indice
+        if indice is not None:
+            _diario_voz.append((datetime.now(), indice))
+        return False
+    if similitud >= 0.70 and indice == _hablante_voz:
+        _posible_hablante = None
+        return False
+    if 0.55 <= similitud < 0.70:
+        _posible_hablante = None
+        return False
+
+    destino = indice if similitud >= 0.70 else None
+    previo = _posible_hablante
+    _posible_hablante = (destino, vector, datetime.now())
+    if previo is None or previo[0] != destino or float(np.dot(previo[1], vector)) < 0.65:
+        return False
+    if destino is None:
+        destino = _agregar_perfil(vector)
+    if destino is None:
+        return False
+    _hablante_voz = destino
+    _diario_voz.append((previo[2], destino))
+    _posible_hablante = None
+    return True
+
+
+def _gestionar_resultado_voz(generacion, vector, metodo):
+    global _sondeo_voz_pendiente, _referencia_voz, _buffer_idioma, _muestras_voz_candidata
+    global _idioma_vocal_sugerido, _cortar_por_hablante
+    _sondeo_voz_pendiente = False
+    if (vector is None or metodo != _metodo_voz() or generacion != _generacion_clasificador or _turno_en_validacion
+            or not _en_intervencion or not _config_visual["detectar_cambio_de_voz"]
+            or not _config_visual["deteccion_automatica_idioma"]):
+        return
+    anterior, _referencia_voz = _referencia_voz, vector
+    cambio = anterior is not None and float(np.dot(anterior, vector)) < 0.55
+    sugerido = None
+    if metodo == "recurrentes":
+        sugerido = _sugerir_idioma_por_voz(vector, cambio)
+    elif metodo == "diarizacion":
+        cambio = _diarizar_voz(vector)
+    if not cambio or not _audio_sin_confirmar:
+        return
+    # Se conserva el texto ya confirmado. Solo el audio pendiente puede reprocesarse.
+    pendientes = list(_audio_sin_confirmar)
+    iniciar_turno_provisional(pendientes[0][0])
+    _idioma_vocal_sugerido = sugerido
+    _cortar_por_hablante = metodo == "diarizacion"
+    for _, bloque in pendientes:
+        guardar_audio_recuperacion(bloque)
+    audio = np.frombuffer(b"".join(bloque for _, bloque in pendientes), dtype=np.int16)
+    _buffer_idioma = _remuestrear_a_16k(audio, SR_ACTUAL)[-int(16000 * VL_BUFFER_SEG):]
+    _muestras_voz_candidata = len(_buffer_idioma)
+    actualizar_texto_parcial()
+    log.info("Cambio de voz probable: solicitando comprobación de idioma")
+
+
 def procesar_audio():
     global _ultimo_intento_clasificar, _clasificando_idioma, _muestras_voz_analizada
     try:
@@ -1807,6 +2014,8 @@ def procesar_audio():
                     _executor_voxlingua.submit(_tarea_clasificar_idioma, _buffer_idioma.copy(),
                                               _generacion_clasificador)
 
+            if modo_auto and _modelo_voz is not None and _config_visual["detectar_cambio_de_voz"]:
+                _registrar_audio_para_sondeo(data)
             procesar_bloque_vosk(_reconocedores[IDIOMA], data)
             if (_turno_en_validacion
                     and _bytes_recuperacion >= int(SR_ACTUAL * 2 * (BUFFER_RECUPERACION_SEG - 0.2))):
@@ -1832,6 +2041,8 @@ def _procesar_cola_ui():
                 except Exception as e:
                     log.exception("Error aplicando resultado: %s", e)
 
+            elif tipo == "resultado_voz":
+                _gestionar_resultado_voz(*msg[1:])
             elif tipo == "resultado_clasificacion":
                 _, idioma, confianza, generacion = msg
                 if (generacion == _generacion_clasificador and _config_visual.get("deteccion_automatica_idioma", True)):
@@ -1929,6 +2140,21 @@ def _cargar_traduccion_bg():
         if origen in idiomas and destino in idiomas:
             traduccion = idiomas[origen].get_translation(idiomas[destino])
             if traduccion is not None:
+                from argostranslate.sbd import StanzaSentencizer
+                import stanza
+
+                class StanzaLocal(StanzaSentencizer):
+                    def lazy_pipeline(self):
+                        if self.stanza_pipeline is None:
+                            self.stanza_pipeline = stanza.Pipeline(
+                                lang=self.stanza_lang_code, dir=str(self.pkg.package_path / "stanza"),
+                                processors="tokenize", use_gpu=False, logging_level="WARNING",
+                                download_method=None)
+                        return self.stanza_pipeline
+
+                interna = traduccion.underlying
+                if isinstance(interna.sentencizer, StanzaSentencizer):
+                    interna.sentencizer = StanzaLocal(interna.pkg)
                 _traducciones[origen, destino] = traduccion
 
 
@@ -1943,9 +2169,20 @@ def _cargar_puntuador_bg():
         _puntuador = None
 
 
+def _cargar_modelo_voz():
+    global _modelo_voz
+    ruta = os.path.join(CARPETA_PROGRAMA, "vosk-model-spk-0.4")
+    if os.path.isdir(ruta):
+        try:
+            _modelo_voz = SpkModel(ruta)
+        except Exception:
+            log.exception("No se pudo cargar el modelo opcional de cambio de voz")
+
+
 def proceso_de_carga():
     try:
         _cargar_modelos_bg()
+        _cargar_modelo_voz()
         _cargar_traduccion_bg()
         _cargar_voxlingua()
         _cargar_puntuador_bg()
@@ -2143,10 +2380,18 @@ def actualizar_preview_widget():
     preview_widget.config(state="disabled")
 
 
+def _cantidad_tonos_bloque():
+    cantidad = _config_visual["cantidad_tonos_bloque"]
+    return max(2, min(8, cantidad)) if type(cantidad) is int else 3
+
+
 def _tonos_bloque(widget, color, giro=0):
     tono, luz, saturacion = rgb_to_hls(*(v / 65535 for v in widget.winfo_rgb(color)))
     luz = max(0.09, min(0.91, luz))
-    for delta in (0, 0.075, -0.075):
+    cantidad = _cantidad_tonos_bloque()
+    paso = 0.075 / max(1, cantidad // 2)
+    for indice in range(cantidad):
+        delta = ((indice + 1) // 2) * paso * (1 if indice % 2 else -1)
         rgb = hls_to_rgb((tono + giro / 360) % 1, luz + delta, saturacion)
         yield "#" + "".join(f"{round(c * 255):02x}" for c in rgb)
 
@@ -2665,6 +2910,21 @@ def abrir_ventana_ajustes():
                                  activebackground="#121212", activeforeground="white")
     _registrar_fuente_ui(chk_bloques, tamaño_offset=-1)
     chk_bloques.pack(pady=(10, 0))
+    fila_tonos = tk.Frame(col_der, bg="#121212")
+    fila_tonos.pack(pady=(3, 0))
+    _label_ui(fila_tonos, "Tonos por idioma", tamaño_offset=-1,
+              bg="#121212", fg="white").pack(side="left", padx=(0, 5))
+    var_tonos = tk.IntVar(value=_cantidad_tonos_bloque())
+
+    def cambiar_cantidad_tonos():
+        if var_tonos.get() != _cantidad_tonos_bloque():
+            _cerrar_edicion()
+            _config_visual["cantidad_tonos_bloque"] = var_tonos.get()
+            aplicar_tema_visual()
+            _renderizar_todo()
+
+    ttk.Spinbox(fila_tonos, from_=2, to=8, width=4, state="readonly",
+                textvariable=var_tonos, command=cambiar_cantidad_tonos).pack(side="left")
 
     actualizar_preview_widget()
 
@@ -2714,6 +2974,31 @@ def abrir_ventana_ajustes():
              highlightthickness=0, troughcolor="#2A2A2A", length=400,
              command=lambda valor: establecer_interlineado(int(float(valor)))).pack(
                  fill="x", padx=40, pady=(0, 5))
+
+    espacios = tk.Frame(contenedor_tipo, bg="#121212")
+    espacios.pack(fill="x", padx=20, pady=(4, 6))
+    for columna, (titulo, clave) in enumerate((
+        ("Original → traducción", "espacio_traduccion_px"),
+        ("Cambio de idioma", "espacio_cambio_idioma_px"),
+        ("Mismo idioma (2/4 vistas)", "espacio_mismo_idioma_px"),
+    )):
+        variable = tk.IntVar(value=_config_visual[clave])
+        espacios.columnconfigure(columna, weight=1)
+        grupo = tk.Frame(espacios, bg="#121212")
+        grupo.grid(row=0, column=columna, padx=4)
+        _label_ui(grupo, titulo, tamaño_offset=-1, bg="#121212", fg="white").pack()
+
+        def cambiar_espacio(valor, clave=clave):
+            nuevo = int(float(valor))
+            if _config_visual[clave] != nuevo:
+                _config_visual[clave] = nuevo
+                aplicar_tema_visual()
+
+        tk.Scale(grupo, from_=0, to=48, orient="horizontal", variable=variable,
+                 bg="#121212", fg="white", highlightthickness=0, troughcolor="#2A2A2A",
+                 length=122, command=cambiar_espacio).pack(pady=(2, 0))
+    _label_ui(contenedor_tipo, "Espacio adicional en píxeles", tamaño_offset=-2,
+              bg="#121212", fg="white").pack()
 
     ttk.Separator(contenedor_tipo, orient="horizontal").pack(fill="x",
                                                              padx=20,
@@ -2972,10 +3257,7 @@ def abrir_ventana_ajustes():
     chk_deteccion = tk.Checkbutton(tab_accesibilidad,
                                    text="Detección automática de idioma",
                                    variable=var_deteccion_idioma,
-                                   command=lambda: [
-                                       _config_visual.update({"deteccion_automatica_idioma": var_deteccion_idioma.get()}),
-                                       guardar_configuracion()
-                                   ],
+                                   command=lambda: establecer_deteccion_automatica(var_deteccion_idioma.get()),
                                    bg="#121212",
                                    fg="white",
                                    selectcolor="#2A2A2A",
@@ -2983,6 +3265,14 @@ def abrir_ventana_ajustes():
                                    activeforeground="white")
     _registrar_fuente_ui(chk_deteccion, tamaño_offset=-1)
     chk_deteccion.pack(pady=2)
+    _label_ui(tab_accesibilidad, "Método de detección por voz", tamaño_offset=0,
+              bg="#121212", fg="white").pack(pady=(8, 2))
+    selector_voz = ttk.Combobox(tab_accesibilidad, state="readonly",
+                                values=tuple(METODOS_VOZ.values()), width=27)
+    selector_voz.set(METODOS_VOZ[_metodo_voz()])
+    selector_voz.bind("<<ComboboxSelected>>", lambda event:
+                     _seleccionar_metodo_voz(tuple(METODOS_VOZ)[selector_voz.current()]))
+    selector_voz.pack(pady=(0, 5))
 
     actualizar_preview_widget()
     guardar_configuracion()
@@ -3596,6 +3886,9 @@ def _interlineado():
 def _aplicar_interlineado(panel):
     espacio = _interlineado()
     panel.configure(spacing1=0, spacing2=espacio, spacing3=espacio)
+    panel.tag_configure("espacio_traduccion", spacing1=_config_visual["espacio_traduccion_px"])
+    panel.tag_configure("espacio_cambio_idioma", spacing1=_config_visual["espacio_cambio_idioma_px"])
+    panel.tag_configure("espacio_mismo_idioma", spacing1=_config_visual["espacio_mismo_idioma_px"])
 
 
 def establecer_interlineado(valor):
@@ -4239,6 +4532,20 @@ def construir_interfaz_principal():
 
     _registrar_fuente_ui(chk_auto_id, tamaño_offset=-1)
     chk_auto_id.pack(side="left", padx=(12,0))
+    var_cambio_voz = tk.BooleanVar(value=_config_visual["detectar_cambio_de_voz"])
+
+    def cambiar_sondeo():
+        _config_visual["detectar_cambio_de_voz"] = var_cambio_voz.get()
+        _reiniciar_sondeo_voz()
+        guardar_configuracion()
+
+    chk_voz = tk.Checkbutton(frame_toggles_ref, text="Cambio de voz (prueba)",
+                             variable=var_cambio_voz, command=cambiar_sondeo,
+                             state="normal" if _modelo_voz is not None else "disabled",
+                             bg=_config_visual["fondo_ventana"], fg="#BBBBBB",
+                             selectcolor="#2A2A2A", highlightthickness=0, relief="flat")
+    _registrar_fuente_ui(chk_voz, tamaño_offset=-1)
+    chk_voz.pack(side="left", padx=(12, 0))
 
     barra_vista = tk.Frame(frame_panel_superior, bg=_config_visual["fondo_ventana"])
     barra_vista.pack(fill="x", padx=20, pady=(0, 4))
@@ -4391,6 +4698,7 @@ def construir_interfaz_principal():
     ventana.bind("<F1>", lambda event: establecer_vista("unica"))
     ventana.bind("<F3>", lambda event: establecer_vista("dividida"))
     ventana.bind("<F4>", lambda event: establecer_vista("separadas"))
+    ventana.bind("<F10>", _cerrar_aplicacion)
     ventana.bind("<F11>", alternar_sin_bordes)
     ventana.bind("<Escape>", _salir_sin_bordes)
     for tecla in ("Prior", "Next", "Home", "End"):
@@ -4421,7 +4729,7 @@ def construir_interfaz_principal():
 # ---------------------------------------------------------------------------
 # Cierre de app
 # ---------------------------------------------------------------------------
-def _cerrar_aplicacion():
+def _cerrar_aplicacion(event=None):
     log.info("Cerrando Terpi...")
     try:
         try:

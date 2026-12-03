@@ -13,6 +13,15 @@ Esta guía usa Windows x64. Puedes clonar el fork o extraer su ZIP en una carpet
 - Para el perfil Completo, descomprime también [inglés completo](https://alphacephei.com/vosk/models/vosk-model-en-us-0.22.zip) y [español completo](https://alphacephei.com/vosk/models/vosk-model-es-0.42.zip) dentro de `terpi`. Selecciónalo en **Recursos (F9)** y reinicia Terpi. El perfil ligero funciona con los dos archivos ligeros.
 - Crea `terpi\translate models` y guarda ahí los paquetes de Argos [inglés → español 1.0](https://argos-net.com/v1/translate-en_es-1_0.argosmodel) y [español → inglés 1.0](https://argos-net.com/v1/translate-es_en-1_0.argosmodel). Terpi los instala al arrancar. Se eligió español → inglés 1.0 porque el modelo 1.9 devolvía texto repetido en la prueba.
 - Crea `terpi\assets\voice recon models` y guarda ahí [silero_vad.onnx](https://raw.githubusercontent.com/snakers4/silero-vad/v5.1/src/silero_vad/data/silero_vad.onnx), [voxlingua107.onnx](https://huggingface.co/christopherthompson81/voxlingua107-lid-onnx/resolve/main/voxlingua107.onnx) y [lang_map.json](https://huggingface.co/christopherthompson81/voxlingua107-lid-onnx/resolve/main/lang_map.json) con sus nombres originales. Silero detecta voz y VoxLingua es el clasificador de idioma.
+- Para probar los tres métodos de detección por voz, descomprime [vosk-model-spk-0.4](https://alphacephei.com/vosk/models/vosk-model-spk-0.4.zip) dentro de `terpi`. Debe quedar `terpi\vosk-model-spk-0.4\final.ext.raw`. Selecciona el método en **Ajustes → Accesibilidad** con **Auto ID** y **Cambio de voz** activados.
+
+### Preparar Argos para funcionar sin conexión
+
+Con conexión y Terpi cerrado, ejecuta estos comandos desde la raíz del fork después de colocar los paquetes `.argosmodel`. Los dos ejemplos descargan los recursos de Stanza que falten. En uso normal, Terpi utiliza los archivos preparados en disco.
+
+```powershell
+& '.\Iniciar Terpi.cmd' -c "from pathlib import Path; from argostranslate import package, translate; [package.install_from_path(p) for p in Path('translate models').glob('*.argosmodel')]; print(translate.translate('Good morning.', 'en', 'es')); print(translate.translate('Buenos dias.', 'es', 'en'))"
+```
 
 ## Puntuación
 

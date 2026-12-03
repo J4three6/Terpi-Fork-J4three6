@@ -1,5 +1,21 @@
 # Cambios de Terpi-Fork-J4three6
 
+## v1.2.0-j4three6.4
+
+### Ventana y lectura
+
+- **F10** cierra Terpi por la misma vía que el cierre normal. Se guardan la ubicación, el tamaño y el modo de la ventana.
+- **Ajustes → Tipografía** ofrece tres deslizadores de **0 a 48 px adicionales**. **Original → traducción** separa el texto y su traducción cuando comparten cuadro. **Cambio de idioma** separa bloques consecutivos de distinto idioma en **Vista única**. **Mismo idioma (2/4 vistas)** separa párrafos en **Vista dividida** y **Vistas separadas**, incluidos los cuadros de traducción. El interlineado de los renglones conserva su propio ajuste.
+- **Ajustes → Apariencia → Tonos por idioma** permite elegir entre **2 y 8 tonos** para **Colores por bloque**. El valor inicial sigue siendo **3**. Cambiarlo recolorea los párrafos visibles y mantiene la relación análoga entre original y traducción.
+- La edición por doble clic admite hasta **5 px** de movimiento desde el primer clic y se abre al soltar el segundo. Al superar esa distancia, el gesto conserva la selección de texto por arrastre.
+
+### Auto ID y traducción
+
+- **Ajustes → Accesibilidad → Método de detección por voz** permite cambiar de método sin reiniciar Terpi. El modelo de voces de Vosk es una descarga opcional y funciona localmente.
+- **Cambio de voz** solicita otra comprobación de idioma al detectar una voz distinta. **Voces recurrentes** usa asociaciones anónimas de voz e idioma durante la sesión para ayudar a confirmar un cambio. **Diarización en directo** agrupa voces por turnos y puede separar hablantes que usan el mismo idioma. Esta última opción funciona con turnos sucesivos y deja sin resolver las voces superpuestas.
+- Los tres métodos complementan Auto ID. El cambio de idioma sigue requiriendo confirmación de VoxLingua. La rapidez y la tasa de cambios falsos en conversaciones reales quedan por medir.
+- Argos usa los recursos preparados de Stanza desde el disco, sin intentar actualizarlos al traducir. Esto corrige el fallo recurrente de traducción que se observó al actualizar esos archivos. La guía incluye la preparación para instalaciones nuevas.
+
 ## v1.2.0-j4three6.3
 
 ### Colores por bloque
