@@ -167,7 +167,7 @@ WM_HOTKEY =0x0312
 WM_QUIT = 0x0012
 MOD_NOREPEAT = 0x4000
 
-VERSION_TERPI = "1.2.0-j4three6.1"
+VERSION_TERPI = "1.2.0-j4three6.2"
 LICENCIA_TERPI = "GPL-3.0"
 
 URL_GITHUB = "https://github.com/fizzyrox00-art/transcriptor-for-terps"
@@ -333,6 +333,8 @@ _config_visual = {
     "sin_bordes": False,
     "rectangulo_sin_bordes": None,
     "vista_dividida": False,
+    "vista": None,
+    "orden_vistas": {},
     "español_a_la_izquierda": False,
     "perfil_vosk": "ligero",
     "silencio_turno_seg": 5,
@@ -403,6 +405,13 @@ chk_puntuacion = None
 label_estado = None
 texto = None
 texto_español = None
+_cuadros = {}
+_arrastre_cuadro = None
+_animacion_cuadros = None
+NOMBRES_VISTA = {"unica": "Vista única", "dividida": "Vista dividida",
+                "separadas": "Vistas separadas"}
+CUADROS_POR_VISTA = {"unica": ("en",), "dividida": ("en", "es"),
+                     "separadas": ("en", "en-es", "es", "es-en")}
 zona_transcripcion = None
 panel_primario = None
 panel_español = None
@@ -907,14 +916,39 @@ def _etiqueta_idioma(idioma):
     return "ingles" if idioma == "INGLÉS" else "español"
 
 
+def _modo_vista():
+    vista = _config_visual["vista"]
+    if vista in NOMBRES_VISTA:
+        return vista
+    return "dividida" if _config_visual["vista_dividida"] else "unica"
+
+
+def _orden_paneles():
+    vista = _modo_vista()
+    claves = CUADROS_POR_VISTA[vista]
+    orden = _config_visual["orden_vistas"].get(vista)
+    if isinstance(orden, list) and len(orden) == len(claves) and all(k in orden for k in claves):
+        return orden[:]
+    if vista == "dividida" and _config_visual["español_a_la_izquierda"]:
+        return list(reversed(claves))
+    return list(claves)
+
+
 def _paneles_activos():
-    return (texto, texto_español) if _config_visual["vista_dividida"] else (texto,)
+    return tuple(_cuadros[k][2] for k in _orden_paneles())
 
 
 def _panel_para_idioma(idioma):
-    if idioma == "ESPAÑOL" and _config_visual["vista_dividida"]:
+    if idioma == "ESPAÑOL" and _modo_vista() != "unica":
         return texto_español
     return texto
+
+
+def _panel_traduccion(idioma):
+    if _modo_vista() == "separadas":
+        clave = "en-es" if idioma == "INGLÉS" else "es-en"
+        return _cuadros[clave][2]
+    return _panel_para_idioma(idioma)
 
 
 @contextmanager
@@ -966,13 +1000,14 @@ def _marca_entrada(entrada, tipo):
 
 
 def _insertar_entrada(panel, entrada):
-    if panel is not _panel_para_idioma(entrada["idioma_origen"]):
-        return
-    panel.insert("end-1c", _texto_original(entrada) + "\n",
-                 (entrada["etiqueta"], _marca_entrada(entrada, "original")))
-    trad = _texto_traducido(entrada)
-    estilo = "traduccion" if trad else "pendiente"
-    panel.insert("end-1c", trad + "\n", (estilo, _marca_entrada(entrada, "traduccion")))
+    idioma = entrada["idioma_origen"]
+    if panel is _panel_para_idioma(idioma):
+        panel.insert("end-1c", _texto_original(entrada) + "\n",
+                     (entrada["etiqueta"], _marca_entrada(entrada, "original")))
+    if panel is _panel_traduccion(idioma):
+        trad = _texto_traducido(entrada)
+        estilo = "traduccion" if trad else "pendiente"
+        panel.insert("end-1c", trad + "\n", (estilo, _marca_entrada(entrada, "traduccion")))
 
 
 def _actualizar_linea(panel, entrada, tipo, contenido, estilo):
@@ -1067,10 +1102,12 @@ def _procesar_entrada(entrada, revision, contenido, corregido):
     cola_ui.put(("aplicar_resultado", entrada, texto_final, trad, revision))
 
 
-def _actualizar_traduccion(panel, entrada):
+def _actualizar_traduccion(entrada):
+    panel = _panel_traduccion(entrada["idioma_origen"])
     contenido = _texto_traducido(entrada)
-    _actualizar_linea(panel, entrada, "traduccion", contenido,
-                      "traduccion" if contenido else "pendiente")
+    with _editar_panel(panel):
+        _actualizar_linea(panel, entrada, "traduccion", contenido,
+                          "traduccion" if contenido else "pendiente")
 
 
 def _aplicar_resultado(entrada, texto_puntuado, trad, revision=0):
@@ -1086,11 +1123,11 @@ def _aplicar_resultado(entrada, texto_puntuado, trad, revision=0):
                               _texto_original(entrada), entrada["etiqueta"])
             if _edicion is not None and _edicion["entrada"] is entrada:
                 _ocultar_original_editado(panel, entrada)
-        entrada["traduccion"] = trad
-        estaba_traduciendo = entrada.pop("estado_traduccion", None) == "traduciendo"
-        if estaba_traduciendo and not trad and TRADUCCION_ACTIVA:
-            entrada["estado_traduccion"] = "error"
-        _actualizar_traduccion(panel, entrada)
+    entrada["traduccion"] = trad
+    estaba_traduciendo = entrada.pop("estado_traduccion", None) == "traduciendo"
+    if estaba_traduciendo and not trad and TRADUCCION_ACTIVA:
+        entrada["estado_traduccion"] = "error"
+    _actualizar_traduccion(entrada)
 
 
 def _guardar_correccion(entrada, contenido):
@@ -1105,7 +1142,7 @@ def _guardar_correccion(entrada, contenido):
         entrada["estado_traduccion"] = "traduciendo"
     with _editar_panel(panel):
         _actualizar_linea(panel, entrada, "original", _texto_original(entrada), entrada["etiqueta"])
-        _actualizar_traduccion(panel, entrada)
+    _actualizar_traduccion(entrada)
     if TRADUCCION_ACTIVA:
         _encolar_procesamiento(entrada, corregido=True)
 
@@ -2155,10 +2192,10 @@ def aplicar_tema_visual():
 
     estilo_trad = "normal" if _config_visual["modo_tdah"] else "italic"
     zona_transcripcion.configure(bg=_config_visual["fondo_ventana"])
-    for titulo in (titulo_panel_primario, titulo_panel_español):
+    for _, titulo, _ in _cuadros.values():
         titulo.configure(bg=_config_visual["fondo_ventana"],
                          fg=_config_visual["color_boton_fg"])
-    for panel in (texto, texto_español):
+    for _, _, panel in _cuadros.values():
         with _editar_panel(panel):
             panel.configure(bg=fondo_txt, font=(fuente_texto_actual, tamaño))
             _aplicar_interlineado(panel)
@@ -3720,6 +3757,7 @@ def alternar_sin_bordes(event=None):
     global _marco_normal, _controles_antes_de_sin_bordes
     _cerrar_edicion()
     _detener_desplazamiento()
+    _soltar_cuadro()
     if _marco_normal is None:
         if ventana.state() == "zoomed":
             ventana.state("normal")
@@ -3761,7 +3799,7 @@ def _salir_sin_bordes(event=None):
         return alternar_sin_bordes()
 
 
-def _crear_panel_transcripcion():
+def _crear_panel_transcripcion(clave):
     panel = tk.Frame(zona_transcripcion)
     titulo = tk.Label(panel, anchor="w", padx=12)
     _registrar_fuente_ui(titulo, estilo="bold")
@@ -3788,17 +3826,129 @@ def _crear_panel_transcripcion():
     transcripcion.menu_transcripcion = menu
     menu.add_command(label="Editar transcripción…", command=lambda: _abrir_editor(menu.entrada))
     transcripcion.bind("<Button-3>", _menu_transcripcion)
+    for widget in (panel, titulo, transcripcion, barra):
+        widget.bind("<Control-ButtonPress-1>",
+                    lambda event: _iniciar_arrastre_cuadro(event, clave), add="+")
+        widget.bind("<B1-Motion>", _mover_cuadro, add="+")
+        widget.bind("<ButtonRelease-1>", _soltar_cuadro, add="+")
     return panel, titulo, transcripcion
 
 
+def _orientacion_paneles():
+    if (_marco_normal is not None
+            and zona_transcripcion.winfo_height() > zona_transcripcion.winfo_width()):
+        return "vertical"
+    return "horizontal"
+
+
+def _posiciones_paneles():
+    orden = _orden_paneles()
+    ancho = zona_transcripcion.winfo_width()
+    alto = zona_transcripcion.winfo_height()
+    vertical = _orientacion_paneles() == "vertical"
+    largo = alto if vertical else ancho
+    margen = (1 if _marco_normal is not None else 4) if len(orden) > 1 else 0
+    posiciones = {}
+    for i, clave in enumerate(orden):
+        inicio = round(largo * i / len(orden)) + margen
+        medida = max(1, round(largo * (i + 1) / len(orden)) - inicio - margen)
+        posiciones[clave] = (0, inicio, ancho, medida) if vertical else (inicio, 0, medida, alto)
+    return posiciones
+
+
+def _colocar_panel(clave, posicion):
+    x, y, ancho, alto = posicion
+    _cuadros[clave][0].place(x=x, y=y, width=ancho, height=alto)
+
+
+def _acomodar_paneles(event=None, animar=False):
+    global _animacion_cuadros
+    if _animacion_cuadros is not None:
+        zona_transcripcion.after_cancel(_animacion_cuadros)
+        _animacion_cuadros = None
+    posiciones = _posiciones_paneles()
+    if _arrastre_cuadro is not None:
+        posiciones.pop(_arrastre_cuadro["clave"], None)
+    if not animar:
+        for clave, posicion in posiciones.items():
+            _colocar_panel(clave, posicion)
+        return
+
+    origenes = {}
+    for clave in posiciones:
+        cuadro = _cuadros[clave][0]
+        origenes[clave] = (cuadro.winfo_x(), cuadro.winfo_y(), cuadro.winfo_width(), cuadro.winfo_height())
+
+    def paso(numero):
+        global _animacion_cuadros
+        avance = 1 - (1 - numero / 7) ** 2
+        for clave, destino in posiciones.items():
+            _colocar_panel(clave, tuple(round(a + (b - a) * avance)
+                                         for a, b in zip(origenes[clave], destino)))
+        _animacion_cuadros = (zona_transcripcion.after(16, paso, numero + 1)
+                             if numero < 7 else None)
+
+    paso(1)
+
+
+def _iniciar_arrastre_cuadro(event, clave):
+    global _arrastre_cuadro, _animacion_cuadros
+    if _modo_vista() == "unica":
+        return
+    _cerrar_edicion()
+    _detener_desplazamiento()
+    if _animacion_cuadros is not None:
+        zona_transcripcion.after_cancel(_animacion_cuadros)
+        _animacion_cuadros = None
+    cuadro = _cuadros[clave][0]
+    _arrastre_cuadro = {"clave": clave, "dx": event.x_root - cuadro.winfo_rootx(),
+                        "dy": event.y_root - cuadro.winfo_rooty(),
+                        "ancho": cuadro.winfo_width(), "alto": cuadro.winfo_height()}
+    cuadro.lift()
+    return "break"
+
+
+def _mover_cuadro(event):
+    estado = _arrastre_cuadro
+    if estado is None:
+        return
+    clave = estado["clave"]
+    ancho, alto = estado["ancho"], estado["alto"]
+    vertical = _orientacion_paneles() == "vertical"
+    x = 0 if vertical else event.x_root - zona_transcripcion.winfo_rootx() - estado["dx"]
+    y = event.y_root - zona_transcripcion.winfo_rooty() - estado["dy"] if vertical else 0
+    _colocar_panel(clave, (x, y, ancho, alto))
+    orden = _orden_paneles()
+    centro = y + alto / 2 if vertical else x + ancho / 2
+    largo = zona_transcripcion.winfo_height() if vertical else zona_transcripcion.winfo_width()
+    indice = max(0, min(len(orden) - 1, int(centro * len(orden) / max(1, largo))))
+    if indice != orden.index(clave):
+        orden.remove(clave)
+        orden.insert(indice, clave)
+        _config_visual["orden_vistas"][_modo_vista()] = orden
+        _acomodar_paneles(animar=True)
+    return "break"
+
+
+def _soltar_cuadro(event=None):
+    global _arrastre_cuadro
+    if _arrastre_cuadro is not None:
+        _arrastre_cuadro = None
+        _acomodar_paneles(animar=True)
+        guardar_configuracion()
+        return "break"
+
+
 def _distribuir_paneles():
-    dividido = _config_visual["vista_dividida"]
+    vista = _modo_vista()
     compacto = _marco_normal is not None
     btn_sin_bordes.config(text="Mostrar bordes (F11)" if compacto else "Sin bordes (F11)")
-    for panel, titulo in ((texto, titulo_panel_primario), (texto_español, titulo_panel_español)):
+    for clave, (cuadro, titulo, panel) in _cuadros.items():
+        if clave not in CUADROS_POR_VISTA[vista]:
+            cuadro.place_forget()
         barra = panel.barra_desplazamiento
+        titulo.pack_forget()
         if compacto:
-            titulo.pack_forget()
             barra.pack_forget()
             panel.configure(padx=4, pady=3, borderwidth=0, highlightthickness=0)
         else:
@@ -3806,37 +3956,37 @@ def _distribuir_paneles():
             panel.configure(padx=15, pady=10,
                             borderwidth=panel.configure("borderwidth")[3],
                             highlightthickness=panel.configure("highlightthickness")[3])
-            if dividido:
+            if vista != "unica":
                 titulo.pack(fill="x", before=panel)
-    margen = 1 if compacto else 4
-    español_izquierda = dividido and _config_visual["español_a_la_izquierda"]
-    zona_transcripcion.columnconfigure(1, weight=int(dividido), uniform="idiomas" if dividido else "")
-    zona_transcripcion.columnconfigure(0, weight=1, uniform="idiomas" if dividido else "")
-    panel_primario.grid(row=0, column=int(español_izquierda), sticky="nsew",
-                        padx=(margen, 0) if español_izquierda else (0, margen if dividido else 0))
-    if dividido:
-        panel_español.grid(row=0, column=int(not español_izquierda), sticky="nsew",
-                           padx=(0, margen) if español_izquierda else (margen, 0))
+    if vista == "separadas":
+        titulo_panel_primario.config(text="Transcripción en inglés")
+        titulo_panel_español.config(text="Transcripción en español")
     else:
-        titulo_panel_primario.pack_forget()
-        panel_español.grid_remove()
-    btn_intercambiar.config(state="normal" if dividido else "disabled")
-    btn_vista.config(text="Vista única" if dividido else "Vista dividida")
+        titulo_panel_primario.config(text="Inglés → Español")
+        titulo_panel_español.config(text="Español → Inglés")
+    btn_intercambiar.config(state="normal" if vista == "dividida" else "disabled")
+    btn_vista.config(text=NOMBRES_VISTA[vista] + " ▾")
+    _acomodar_paneles()
 
 
-def alternar_vista_dividida():
-    _cerrar_edicion()
-    _config_visual["vista_dividida"] = not _config_visual["vista_dividida"]
-    _distribuir_paneles()
-    _renderizar_todo()
-    guardar_configuracion()
+def establecer_vista(vista):
+    if vista != _modo_vista():
+        _cerrar_edicion()
+        _detener_desplazamiento()
+        _soltar_cuadro()
+        _config_visual["vista"] = vista
+        _distribuir_paneles()
+        _renderizar_todo()
+        guardar_configuracion()
+    return "break"
 
 
 def intercambiar_paneles():
-    if _config_visual["vista_dividida"]:
+    if _modo_vista() == "dividida":
         _cerrar_edicion()
-        _config_visual["español_a_la_izquierda"] = not _config_visual["español_a_la_izquierda"]
-        _distribuir_paneles()
+        _soltar_cuadro()
+        _config_visual["orden_vistas"]["dividida"] = list(reversed(_orden_paneles()))
+        _acomodar_paneles(animar=True)
         guardar_configuracion()
 
 
@@ -4048,7 +4198,13 @@ def construir_interfaz_principal():
 
     barra_vista = tk.Frame(frame_panel_superior, bg=_config_visual["fondo_ventana"])
     barra_vista.pack(fill="x", padx=20, pady=(0, 4))
-    btn_vista = tk.Button(barra_vista, command=alternar_vista_dividida, relief="flat")
+    btn_vista = tk.Button(barra_vista, relief="flat")
+    menu_vistas = tk.Menu(btn_vista, tearoff=False)
+    for vista, tecla in (("unica", "F1"), ("dividida", "F3"), ("separadas", "F4")):
+        menu_vistas.add_command(label=NOMBRES_VISTA[vista], accelerator=tecla,
+                                command=lambda vista=vista: establecer_vista(vista))
+    btn_vista.config(command=lambda: menu_vistas.post(
+        btn_vista.winfo_rootx(), btn_vista.winfo_rooty() + btn_vista.winfo_height()))
     btn_intercambiar = tk.Button(barra_vista, text="Intercambiar lados",
                                   command=intercambiar_paneles, relief="flat")
     btn_recursos = tk.Button(barra_vista, text="Recursos (F9)", command=abrir_recursos,
@@ -4072,7 +4228,7 @@ def construir_interfaz_principal():
         fill="x",
         padx=20,
         pady=(0, 8))
-    label_atajos = tk.Label(frame_panel_inferior, text=("F10: Limpiar pantalla | "
+    label_atajos = tk.Label(frame_panel_inferior, text=("F2: Limpiar pantalla | "
                                                         "F5: Refrescar dispositivos | "
                                                         "F6: Traducción | "
                                                         "F7: Puntuación | "
@@ -4091,10 +4247,13 @@ def construir_interfaz_principal():
     zona_transcripcion = tk.Frame(ventana)
     zona_transcripcion.pack(fill="both", expand=True, padx=20, pady=(5, 15))
     zona_transcripcion.rowconfigure(0, weight=1)
-    panel_primario, titulo_panel_primario, texto = _crear_panel_transcripcion()
-    panel_español, titulo_panel_español, texto_español = _crear_panel_transcripcion()
-    titulo_panel_primario.config(text="Inglés → Español")
-    titulo_panel_español.config(text="Español → Inglés")
+    for clave in CUADROS_POR_VISTA["separadas"]:
+        _cuadros[clave] = _crear_panel_transcripcion(clave)
+    panel_primario, titulo_panel_primario, texto = _cuadros["en"]
+    panel_español, titulo_panel_español, texto_español = _cuadros["es"]
+    _cuadros["en-es"][1].config(text="Traducción inglés → español")
+    _cuadros["es-en"][1].config(text="Traducción español → inglés")
+    zona_transcripcion.bind("<Configure>", _acomodar_paneles)
     _distribuir_paneles()
 
     frame_bienvenida = tk.Frame(texto,
@@ -4163,7 +4322,7 @@ def construir_interfaz_principal():
                                     state="readonly", textvariable=var_silencio,
                                     command=ajustar_silencio)
     selector_silencio.pack(side="left")
-    btn_limpiar = tk.Button(barra_rapida, text="Limpiar (F10)", relief="flat",
+    btn_limpiar = tk.Button(barra_rapida, text="Limpiar (F2)", relief="flat",
                             command=limpiar_conversacion)
     _registrar_fuente_ui(btn_limpiar, tamaño_offset=-1)
     btn_limpiar.pack(side="left", padx=(12, 0))
@@ -4184,14 +4343,16 @@ def construir_interfaz_principal():
     btn_reiniciar.config(command=refrescar_lista_dispositivos)
 
     ventana.bind("<ButtonPress-1>", _cerrar_edicion_al_pulsar_fuera, add="+")
-    ventana.bind("<F10>", limpiar_conversacion)
+    ventana.bind("<F2>", limpiar_conversacion)
+    ventana.bind("<F1>", lambda event: establecer_vista("unica"))
+    ventana.bind("<F3>", lambda event: establecer_vista("dividida"))
+    ventana.bind("<F4>", lambda event: establecer_vista("separadas"))
     ventana.bind("<F11>", alternar_sin_bordes)
     ventana.bind("<Escape>", _salir_sin_bordes)
     for tecla in ("Prior", "Next", "Home", "End"):
         ventana.bind(f"<{tecla}>", _desplazar_con_tecla)
     atajos = {
         "<space>": cambiar_idioma,
-        "<F2>": limpiar_conversacion,
         "<F5>": lambda event: refrescar_lista_dispositivos(),
         "<F6>": alternar_traduccion_teclado,
         "<F7>": alternar_puntuacion_teclado,
