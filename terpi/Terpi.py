@@ -7,6 +7,7 @@ from tkinter import ttk, colorchooser, filedialog
 import json
 import queue
 import sys
+import subprocess
 import os
 import logging
 import threading
@@ -121,6 +122,10 @@ if getattr(sys, "frozen", False):
 else:
     CARPETA_PROGRAMA = os.path.dirname(os.path.abspath(__file__))
 
+# El lanzador ejecuta Python en modo aislado. Solo añadimos la carpeta del programa.
+sys.path.insert(0, CARPETA_PROGRAMA)
+import terpi_subtitulos
+
 MODELO_ES = os.path.join(CARPETA_PROGRAMA, "vosk-model-es-0.42")
 MODELO_EN = os.path.join(CARPETA_PROGRAMA, "vosk-model-en-us-0.22")
 CARPETA_TRADUCCIONES = os.path.join(CARPETA_PROGRAMA, "translate models")
@@ -163,12 +168,19 @@ BUFFER_RECUPERACION_SEG = 8.0
 PAUSA_PARA_REVISAR_IDIOMA_SEG = 0.5
 
 HOTKEY_ID = 1
-VK_F8 = 0x77
+ATAJOS_FUNCION = tuple(f"F{i}" for i in range(1, 13))
+ACCIONES_ATAJO = {
+    "unica": "Vista única", "dividida": "Vista dividida", "separadas": "Vistas separadas",
+    "limpiar": "Limpiar", "fuente": "Refrescar fuentes", "traduccion": "Traducción",
+    "puntuacion": "Puntuación", "idioma": "Cambiar idioma", "recursos": "Recursos",
+    "cerrar": "Cerrar Terpi", "bordes": "Sin bordes", "motor": "Cambiar motor",
+}
+ATAJOS_PREDETERMINADOS = dict(zip(ATAJOS_FUNCION, ACCIONES_ATAJO))
 WM_HOTKEY =0x0312
 WM_QUIT = 0x0012
 MOD_NOREPEAT = 0x4000
 
-VERSION_TERPI = "1.2.0-j4three6.4"
+VERSION_TERPI = "1.2.0-j4three6.5"
 LICENCIA_TERPI = "GPL-3.0"
 
 URL_GITHUB = "https://github.com/fizzyrox00-art/transcriptor-for-terps"
@@ -332,12 +344,15 @@ _config_visual = {
     "color_boton_active": "#3a3a3a",
     "geometria_ventana": "900x650+100+50",
     "sin_bordes": False,
+    "sin_bordes_siempre_encima": False,
     "rectangulo_sin_bordes": None,
     "vista_dividida": False,
     "vista": None,
     "orden_vistas": {},
     "español_a_la_izquierda": False,
     "perfil_vosk": "ligero",
+    "motor_subtitulos": False,
+    "atajos_funcion": {},
     "silencio_turno_seg": 5,
     "interlineado_px": None,
     "espacio_traduccion_px": 0,
@@ -405,6 +420,14 @@ frame_fuente_ref = None
 frame_toggles_ref = None
 frame_panel_superior = None
 combo_fuente = None
+var_motor_subtitulos = None
+_lectores_subtitulos = None
+_borradores_subtitulos = {}
+_ultimos_subtitulos = {}
+_estados_subtitulos = {}
+_cargando_vosk_en_vivo = False
+_rotulos_atajos = {}
+_menu_vistas = None
 btn_reiniciar = None
 var_traduccion = None
 chk_traduccion = None
@@ -437,10 +460,8 @@ _perfil_vosk_activo = ""
 _proceso = psutil.Process()
 preview_widget = None
 label_fondo = None
-btn_mostrar_flotante = None
 btn_sin_bordes = None
 _marco_normal = None
-_controles_antes_de_sin_bordes = False
 _tiradores = []
 ALTURA_MINIMA_VENTANA = 144
 barra_rapida = None
@@ -1105,6 +1126,9 @@ def mostrar_parcial(contenido):
 
 
 def actualizar_texto_parcial():
+    if _config_visual["motor_subtitulos"]:
+        _mostrar_borradores_subtitulos()
+        return
     partes = []
 
     if _buffer_frase:
@@ -1116,18 +1140,19 @@ def actualizar_texto_parcial():
 
     mostrar_parcial(contenido)
 
-def mostrar_final(contenido, inicio=None):
-    etiqueta = _etiqueta_idioma(IDIOMA)
+def mostrar_final(contenido, inicio=None, desde_subtitulos=False, idioma=None):
+    idioma = idioma or IDIOMA
+    etiqueta = _etiqueta_idioma(idioma)
     bloque = _bloques_por_idioma.get(IDIOMA, 0)
-    _bloques_por_idioma[IDIOMA] = bloque + 1
+    _bloques_por_idioma[idioma] = bloque + 1
     entrada = {
         "bloque": bloque,
-        "cambio_idioma": bool(historial and historial[-1]["idioma_origen"] != IDIOMA),
+        "cambio_idioma": bool(historial and historial[-1]["idioma_origen"] != idioma),
         "original": contenido,
         "etiqueta": etiqueta,
         "hora": (inicio or datetime.now()).strftime("%H:%M:%S"),
         "traduccion": None,
-        "idioma_origen": IDIOMA,
+        "idioma_origen": idioma,
         "contenido_crudo": contenido,
         "revision": 0,
     }
@@ -1138,7 +1163,7 @@ def mostrar_final(contenido, inicio=None):
             _insertar_entrada(panel, entrada)
             panel.mark_set("parcial_inicio", "end-1c")
     ocultar_bienvenida()
-    _encolar_procesamiento(entrada)
+    _encolar_procesamiento(entrada, corregido=desde_subtitulos)
 
 
 def _encolar_procesamiento(entrada, corregido=False):
@@ -1448,8 +1473,14 @@ def _cerrar_si_hay_silencio(ahora):
 
 def revisar_buffer():
     try:
+        if _config_visual["motor_subtitulos"]:
+            ahora = time.monotonic()
+            for idioma, borrador in _borradores_subtitulos.items():
+                if (borrador.ultimo_cambio is not None
+                        and ahora - borrador.ultimo_cambio >= _config_visual["silencio_turno_seg"]):
+                    _cerrar_bloque_subtitulos(idioma)
         # WASAPI puede dejar de entregar bloques cuando se detiene la reproducción.
-        if audio_queue.empty():
+        elif audio_queue.empty():
             _cerrar_si_hay_silencio(time.monotonic())
     except Exception:
         log.exception("Error comprobando el fin del turno")
@@ -1472,6 +1503,8 @@ def es_alucinacion(texto_final, resultado_json):
 
 def _aplicar_dispositivos(dispositivos):
     global _dispositivos_cache, _primera_carga
+    if _config_visual["motor_subtitulos"]:
+        return
     _dispositivos_cache = dispositivos
 
     etiquetas = []
@@ -1499,6 +1532,10 @@ def _aplicar_dispositivos(dispositivos):
 
 
 def refrescar_lista_dispositivos():
+    if _config_visual["motor_subtitulos"]:
+        _cerrar_bloque_subtitulos()
+        _iniciar_lectores_subtitulos()
+        return
     label_estado.config(text="⏳ Buscando dispositivos de audio... (Espere un segundo)")
     ventana.update()
 
@@ -1514,6 +1551,8 @@ def refrescar_lista_dispositivos():
 
 
 def al_cambiar_fuente(event=None):
+    if _config_visual["motor_subtitulos"]:
+        return
     sel = combo_fuente.current()
     if sel < 0 or sel >= len(_dispositivos_cache):
         return
@@ -1527,11 +1566,148 @@ def al_cambiar_fuente(event=None):
 
 
 
-def cambiar_idioma(event):
+def cambiar_idioma(event=None):
     global IDIOMA
+    if _config_visual["motor_subtitulos"]:
+        return "break"
     _cerrar_turno()
     IDIOMA = "ESPAÑOL" if IDIOMA == "INGLÉS" else "INGLÉS"
-    ventana.title("[EN] Terpi" if IDIOMA == "INGLÉS" else "[ES] Terpi")
+    _actualizar_titulo_motor()
+    return "break"
+
+
+def _mostrar_borradores_subtitulos():
+    activos = sorted(((idioma, borrador) for idioma, borrador in _borradores_subtitulos.items()
+                      if borrador.hora is not None and borrador.texto),
+                     key=lambda item: item[1].hora)
+    for panel in _paneles_activos():
+        partes = [f"[{borrador.hora:%H:%M:%S}] {borrador.texto}…"
+                  for idioma, borrador in activos if _panel_para_idioma(idioma) is panel]
+        nuevo = "\n".join(partes)
+        if panel.get("parcial_inicio", "end-1c") != nuevo:
+            with _editar_panel(panel):
+                panel.delete("parcial_inicio", "end-1c")
+                if nuevo:
+                    panel.insert("end-1c", nuevo, ("parcial",))
+    actualizar_bienvenida()
+
+
+def _cerrar_bloque_subtitulos(idioma=None):
+    fuentes = (idioma,) if idioma is not None else tuple(_borradores_subtitulos)
+    for fuente in fuentes:
+        borrador = _borradores_subtitulos.get(fuente)
+        if borrador is not None:
+            texto, hora = borrador.sellar()
+            if texto and hora is not None:
+                mostrar_final(texto, hora, desde_subtitulos=True, idioma=fuente)
+    _mostrar_borradores_subtitulos()
+
+
+def _actualizar_titulo_motor():
+    if _config_visual["motor_subtitulos"]:
+        ventana.title("[Windows EN · Chrome ES] Terpi")
+    else:
+        idioma = "EN" if IDIOMA == "INGLÉS" else "ES"
+        ventana.title(f"[{idioma} · Vosk] Terpi")
+
+
+def _mostrar_estado_subtitulos():
+    estados = [_estados_subtitulos.get(idioma, f"Buscando subtítulos de {fuente}…")
+               for idioma, (fuente, _, _) in terpi_subtitulos.FUENTES.items()]
+    label_estado.config(text="  |  ".join(estados))
+
+
+def _detener_lectores_subtitulos():
+    global _lectores_subtitulos
+    if _lectores_subtitulos is not None:
+        _lectores_subtitulos.cerrar()
+        _lectores_subtitulos = None
+
+
+def _iniciar_lectores_subtitulos():
+    global _lectores_subtitulos
+    _detener_lectores_subtitulos()
+    _borradores_subtitulos.clear()
+    _borradores_subtitulos.update(
+        (idioma, terpi_subtitulos.BorradorSubtitulos(_ultimos_subtitulos.get(idioma, "")))
+        for idioma in terpi_subtitulos.FUENTES)
+    _estados_subtitulos.clear()
+    _actualizar_titulo_motor()
+    combo_fuente.configure(state="disabled")
+    combo_fuente.set("Windows (inglés) · Chrome (español)")
+    _mostrar_estado_subtitulos()
+    if terpi_subtitulos.disponible():
+        _lectores_subtitulos = terpi_subtitulos.LectoresSubtitulos(cola_ui)
+        _lectores_subtitulos.iniciar()
+    else:
+        label_estado.config(text="Faltan UI Automation y comtypes en el Python de Terpi.")
+
+
+def _recibir_subtitulo(lector, idioma, contenido, hora, ahora, inicial=False):
+    if lector is not _lectores_subtitulos or not _config_visual["motor_subtitulos"]:
+        return
+    _ultimos_subtitulos[idioma] = contenido
+    _borradores_subtitulos[idioma].incorporar(contenido, hora, ahora)
+    _mostrar_borradores_subtitulos()
+
+
+def _asegurar_vosk():
+    global _cargando_vosk_en_vivo
+    if all(_modelos.values()):
+        refrescar_lista_dispositivos()
+    elif not _cargando_vosk_en_vivo:
+        _cargando_vosk_en_vivo = True
+        label_estado.config(text="Cargando Vosk…")
+
+        def cargar():
+            error = None
+            try:
+                _cargar_modelos_bg(mostrar_progreso=False)
+                _cargar_modelo_voz()
+            except Exception as exc:
+                error = str(exc)
+                log.exception("No se pudo activar Vosk")
+            cola_ui.put(("vosk_listo", error))
+
+        threading.Thread(target=cargar, name="Carga Vosk", daemon=True).start()
+
+
+def cambiar_motor_subtitulos(activar=None):
+    global _primera_carga
+    actual = _config_visual["motor_subtitulos"]
+    if activar is None:
+        activar = not actual
+    if activar == actual:
+        return "break"
+    if activar and not terpi_subtitulos.disponible():
+        var_motor_subtitulos.set(False)
+        label_estado.config(text="Falta UI Automation en el Python local de Terpi.")
+        return "break"
+    if actual:
+        _cerrar_bloque_subtitulos()
+        _detener_lectores_subtitulos()
+    else:
+        cerrar_stream()
+        _cerrar_turno()
+        for _ in range(audio_queue.qsize()):
+            try:
+                audio_queue.get_nowait()
+            except queue.Empty:
+                break
+    _config_visual["motor_subtitulos"] = activar
+    _actualizar_titulo_motor()
+    var_motor_subtitulos.set(activar)
+    _actualizar_rotulos_atajos()
+    guardar_configuracion()
+    if activar:
+        liberar_atajo_global()
+        _iniciar_lectores_subtitulos()
+    else:
+        registrar_atajo_global()
+        combo_fuente.configure(state="readonly")
+        _primera_carga = True
+        _asegurar_vosk()
+    return "break"
 
 
 def _ruta_asset(relativa):
@@ -1688,7 +1864,7 @@ def corregir_idioma_automatico(nuevo_idioma):
     mostrar_parcial("")
     IDIOMA = nuevo_idioma
 
-    ventana.title("[EN] Terpi" if IDIOMA == "INGLÉS" else "[ES] Terpi")
+    _actualizar_titulo_motor()
 
     rec_nuevo.Reset()
     _turno_en_validacion = False
@@ -1703,6 +1879,9 @@ def corregir_idioma_automatico(nuevo_idioma):
 
 def limpiar_conversacion(event=None):
     global _buffer_frase, _buffer_vad
+    if _config_visual["motor_subtitulos"]:
+        for borrador in _borradores_subtitulos.values():
+            borrador.sellar()
     _cerrar_edicion(guardar=False)
     historial.clear()
     _bloques_por_idioma.clear()
@@ -1724,13 +1903,11 @@ def limpiar_conversacion(event=None):
 
 
 def alternar_traduccion_teclado(event=None):
-    var_traduccion.set(not var_traduccion.get())
-    alternar_traduccion()
+    chk_traduccion.invoke()
 
 
 def alternar_puntuacion_teclado(event=None):
-    var_puntuacion.set(not var_puntuacion.get())
-    alternar_puntuacion()
+    chk_puntuacion.invoke()
 
 def guardar_audio_recuperacion(data):
     global _bytes_recuperacion
@@ -1984,6 +2161,8 @@ def _gestionar_resultado_voz(generacion, vector, metodo):
 def procesar_audio():
     global _ultimo_intento_clasificar, _clasificando_idioma, _muestras_voz_analizada
     try:
+        if _config_visual["motor_subtitulos"]:
+            return
         for _ in range(BLOQUES_POR_CICLO):
             if _reconocedores.get(IDIOMA) is None:
                 break
@@ -2027,6 +2206,7 @@ def procesar_audio():
 
 
 def _procesar_cola_ui():
+    global _cargando_vosk_en_vivo
     try:
         for _ in range(20):
             try:
@@ -2041,6 +2221,20 @@ def _procesar_cola_ui():
                 except Exception as e:
                     log.exception("Error aplicando resultado: %s", e)
 
+            elif tipo == "texto_subtitulos":
+                _recibir_subtitulo(*msg[1:])
+            elif tipo == "estado_subtitulos":
+                _, lector, idioma, estado = msg
+                if lector is _lectores_subtitulos:
+                    _estados_subtitulos[idioma] = estado
+                    _mostrar_estado_subtitulos()
+            elif tipo == "vosk_listo":
+                _cargando_vosk_en_vivo = False
+                if not _config_visual["motor_subtitulos"]:
+                    if msg[1] is None:
+                        refrescar_lista_dispositivos()
+                    else:
+                        label_estado.config(text=f"No se pudo iniciar Vosk: {msg[1]}")
             elif tipo == "resultado_voz":
                 _gestionar_resultado_voz(*msg[1:])
             elif tipo == "resultado_clasificacion":
@@ -2048,7 +2242,8 @@ def _procesar_cola_ui():
                 if (generacion == _generacion_clasificador and _config_visual.get("deteccion_automatica_idioma", True)):
                     gestionar_resultado_clasificacion(idioma, confianza)
             elif tipo == "cambiar_idioma_manual":
-                cambiar_idioma(None)
+                if msg[1] == _tecla_accion("idioma"):
+                    cambiar_idioma()
             else:
                 log.warning("Mensaje UI desconocido: %r", tipo)
 
@@ -2089,7 +2284,7 @@ def actualizar_mensaje(texto_nuevo):
     ventana.after(0, lambda: mensaje_carga.config(text=texto_nuevo))
 
 
-def _cargar_modelos_bg():
+def _cargar_modelos_bg(mostrar_progreso=True):
     global _perfil_vosk_activo
     ligeros = {
         "ESPAÑOL": os.path.join(CARPETA_PROGRAMA, "vosk-model-small-es-0.42"),
@@ -2104,8 +2299,11 @@ def _cargar_modelos_bg():
         log.warning("Faltan modelos ligeros. Se cargarán los completos.")
 
     for numero, (idioma, ruta) in enumerate(rutas.items(), 1):
-        actualizar_mensaje(f"Cargando voz en {idioma.lower()} "
-                           f"({numero}/{len(rutas)}, modo {_perfil_vosk_activo.lower()})…")
+        if _modelos[idioma] is not None:
+            continue
+        if mostrar_progreso:
+            actualizar_mensaje(f"Cargando voz en {idioma.lower()} "
+                               f"({numero}/{len(rutas)}, modo {_perfil_vosk_activo.lower()})…")
         inicio = time.perf_counter()
         if not os.path.isdir(ruta):
             raise FileNotFoundError(f"No se encontró el modelo de {idioma.lower()}: {ruta}")
@@ -2181,8 +2379,9 @@ def _cargar_modelo_voz():
 
 def proceso_de_carga():
     try:
-        _cargar_modelos_bg()
-        _cargar_modelo_voz()
+        if not _config_visual["motor_subtitulos"]:
+            _cargar_modelos_bg()
+            _cargar_modelo_voz()
         _cargar_traduccion_bg()
         _cargar_voxlingua()
         _cargar_puntuador_bg()
@@ -2926,6 +3125,20 @@ def abrir_ventana_ajustes():
     ttk.Spinbox(fila_tonos, from_=2, to=8, width=4, state="readonly",
                 textvariable=var_tonos, command=cambiar_cantidad_tonos).pack(side="left")
 
+    var_encima = tk.BooleanVar(value=_config_visual["sin_bordes_siempre_encima"])
+
+    def cambiar_siempre_encima():
+        _config_visual["sin_bordes_siempre_encima"] = var_encima.get()
+        _aplicar_siempre_encima()
+        guardar_configuracion()
+
+    chk_encima = tk.Checkbutton(col_der, text="Siempre encima en Sin bordes",
+                                variable=var_encima, command=cambiar_siempre_encima,
+                                bg="#121212", fg="white", selectcolor="#2A2A2A",
+                                activebackground="#121212", activeforeground="white")
+    _registrar_fuente_ui(chk_encima, tamaño_offset=-1)
+    chk_encima.pack(pady=(10, 0))
+
     actualizar_preview_widget()
 
     # -----------------------------------------------------------------------
@@ -3282,6 +3495,39 @@ def abrir_ventana_ajustes():
     # -----------------------------------------------------------------------
     # PESTAÑA 4: Acerca de
     # -----------------------------------------------------------------------
+
+    tab_motor = tk.Frame(notebook, bg="#121212")
+    notebook.add(tab_motor, text="Motor y atajos")
+    selector_motor = ttk.Checkbutton(
+        tab_motor, text="Subtítulos de Windows (EN) y Chrome (ES)",
+        variable=var_motor_subtitulos, command=lambda:
+        cambiar_motor_subtitulos(var_motor_subtitulos.get()))
+    selector_motor.pack(padx=12, pady=(12, 4), anchor="w")
+    ttk.Label(tab_motor, text="Activa ambos subtítulos. Terpi lee inglés de Windows y español de Chrome en paralelo.",
+              wraplength=420).pack(padx=12, pady=(0, 10), anchor="w")
+    tabla = ttk.Frame(tab_motor)
+    tabla.pack(fill="x", padx=12)
+    valores = ("Sin asignar", *ACCIONES_ATAJO.values())
+    acciones_por_rotulo = {rotulo: accion for accion, rotulo in ACCIONES_ATAJO.items()}
+    selectores = {}
+
+    def sincronizar_atajos():
+        for tecla, combo in selectores.items():
+            combo.set(ACCIONES_ATAJO.get(_atajos_activos()[tecla], "Sin asignar"))
+
+    def cambiar_atajo(tecla):
+        _asignar_atajo(tecla, acciones_por_rotulo.get(selectores[tecla].get()))
+        sincronizar_atajos()
+
+    for indice, tecla in enumerate(ATAJOS_FUNCION):
+        columna, fila = divmod(indice, 6)
+        ttk.Label(tabla, text=tecla).grid(row=fila, column=2 * columna, padx=(3, 5), pady=3)
+        combo = ttk.Combobox(tabla, state="readonly", width=17, values=valores)
+        combo.grid(row=fila, column=2 * columna + 1, padx=(0, 8), pady=3, sticky="ew")
+        tabla.columnconfigure(2 * columna + 1, weight=1)
+        selectores[tecla] = combo
+        combo.bind("<<ComboboxSelected>>", lambda event, tecla=tecla: cambiar_atajo(tecla))
+    sincronizar_atajos()
 
     tab_acerca = tk.Frame(notebook, bg="#121212")
     notebook.add(tab_acerca, text="ℹ️ Acerca de")
@@ -3778,14 +4024,9 @@ def ocultar_panel_superior():
     frame_panel_superior.pack_forget()
     label_estado.pack_forget()
     frame_panel_inferior.pack_forget()
-    btn_mostrar_flotante.pack_forget()
-    if _marco_normal is None:
-        btn_mostrar_flotante.pack(anchor="e", padx=20, pady=(5, 0),
-                                  before=zona_transcripcion)
 
 
 def mostrar_panel_superior():
-    btn_mostrar_flotante.pack_forget()
     frame_panel_superior.pack(fill="x",
                               padx=0,
                               pady=0,
@@ -3801,40 +4042,125 @@ def mostrar_panel_superior():
                               before=zona_transcripcion)
 
 
-def alternar_panel_superior():
-    if frame_panel_superior.winfo_ismapped():
-        ocultar_panel_superior()
-    else:
-        mostrar_panel_superior()
+def _atajos_activos():
+    atajos = ATAJOS_PREDETERMINADOS.copy()
+    guardados = _config_visual["atajos_funcion"]
+    if isinstance(guardados, dict):
+        usados = set()
+        for tecla in ATAJOS_FUNCION:
+            accion = guardados.get(tecla, atajos[tecla])
+            if isinstance(accion, str) and accion in ACCIONES_ATAJO and accion not in usados:
+                atajos[tecla] = accion
+                usados.add(accion)
+            else:
+                atajos[tecla] = None
+    return atajos
+
+
+def _tecla_accion(accion):
+    return next((tecla for tecla, valor in _atajos_activos().items() if valor == accion), "")
+
+
+def _con_atajo(titulo, accion):
+    tecla = _tecla_accion(accion)
+    return f"{titulo} ({tecla})" if tecla else titulo
+
+
+def _actualizar_rotulos_atajos():
+    for accion, (widget, titulo) in _rotulos_atajos.items():
+        widget.configure(text=_con_atajo(titulo, accion))
+    for widget, titulo, accion, activo in (
+        (chk_traduccion, "🌐 Traducción", "traduccion", TRADUCCION_ACTIVA),
+        (chk_puntuacion, "✒️ Puntuación", "puntuacion", PUNTUACION_ACTIVA),
+    ):
+        widget.configure(text=f"{_con_atajo(titulo, accion)}: {'ON' if activo else 'OFF'}")
+    btn_sin_bordes.config(text=_con_atajo(
+        "Mostrar bordes" if _marco_normal is not None else "Sin bordes", "bordes"))
+    for i, vista in enumerate(("unica", "dividida", "separadas")):
+        _menu_vistas.entryconfigure(i, accelerator=_tecla_accion(vista))
+    partes = [f"{tecla}: {ACCIONES_ATAJO[accion]}" for tecla, accion in _atajos_activos().items()
+              if accion in ("limpiar", "fuente", "motor")]
+    if not _config_visual["motor_subtitulos"]:
+        partes.append("Espacio: Cambiar idioma")
+    partes.append("Ctrl+rueda: Tamaño")
+    label_atajos.config(text=" | ".join(partes))
+
+
+def _asignar_atajo(tecla, accion):
+    atajos = _atajos_activos()
+    tecla_idioma = _tecla_accion("idioma")
+    anterior = atajos[tecla]
+    if accion == anterior:
+        return
+    if accion is not None:
+        otra = _tecla_accion(accion)
+        if otra:
+            atajos[otra] = anterior
+    atajos[tecla] = accion
+    _config_visual["atajos_funcion"] = atajos
+    _actualizar_rotulos_atajos()
+    if tecla_idioma != _tecla_accion("idioma"):
+        liberar_atajo_global()
+        registrar_atajo_global()
+    guardar_configuracion()
+
+
+def _ejecutar_atajo(accion, event):
+    if accion is None:
+        return
+    if _edicion is not None and event.widget is _edicion["campo"] and event.keysym == "space":
+        return
+    if accion == "cerrar":
+        return _cerrar_aplicacion(reiniciar=bool(event.state & 0x0001))
+    if accion in NOMBRES_VISTA:
+        return establecer_vista(accion)
+    if accion == "motor":
+        return cambiar_motor_subtitulos()
+    if accion == "fuente":
+        refrescar_lista_dispositivos()
+        return "break"
+    acciones = {"limpiar": limpiar_conversacion, "traduccion": alternar_traduccion_teclado,
+                "puntuacion": alternar_puntuacion_teclado, "idioma": cambiar_idioma,
+                "recursos": abrir_recursos,
+                "bordes": alternar_sin_bordes}
+    acciones[accion](event)
+    return "break"
+
 
 def registrar_atajo_global():
     global _hotkey_thread
+    if _config_visual["motor_subtitulos"]:
+        return
 
     if _hotkey_thread is not None:
         if _hotkey_thread.is_alive():
             return
 
-    _hotkey_thread = threading.Thread(target=_bucle_atajo_global, name="AtajoGlobal", daemon=True)
+    tecla = _tecla_accion("idioma")
+    if not tecla:
+        return
+    _hotkey_thread = threading.Thread(target=_bucle_atajo_global, args=(tecla,),
+                                      name="AtajoGlobal", daemon=True)
 
     _hotkey_thread.start()
 
-def _bucle_atajo_global():
+def _bucle_atajo_global(tecla):
     global _hotkey_registrado
     global _hotkey_thread_id
 
     user32 = ctypes.WinDLL("user32", use_last_error=True)
-    _hotkey_thread_id = (ctypes.windll.kernel32.GetCurrentThreadId())
-
     mensaje = wintypes.MSG()
+    user32.PeekMessageW(ctypes.byref(mensaje), None, 0, 0, 0)
+    _hotkey_thread_id = ctypes.windll.kernel32.GetCurrentThreadId()
 
-    _hotkey_registrado = bool(user32.RegisterHotKey( None, HOTKEY_ID, MOD_NOREPEAT, VK_F8))
+    _hotkey_registrado = bool(user32.RegisterHotKey( None, HOTKEY_ID, MOD_NOREPEAT, 0x70 + int(tecla[1:]) - 1))
 
     if not _hotkey_registrado:
-        log.warning( "No se pudo registrar F8. Error: %d", ctypes.get_last_error())
+        log.warning("No se pudo registrar %s. Error: %d", tecla, ctypes.get_last_error())
         _hotkey_thread_id = None
         return
 
-    log.info("Atajo global F8 registrado")
+    log.info("Atajo global %s registrado", tecla)
 
     try:
         while True:
@@ -3846,8 +4172,7 @@ def _bucle_atajo_global():
                 break
 
             if (mensaje.message == WM_HOTKEY and mensaje.wParam == HOTKEY_ID):
-                log.info("Pulsación global F8 detectada")
-                cola_ui.put(("cambiar_idioma_manual",))
+                cola_ui.put(("cambiar_idioma_manual", tecla))
 
     finally:
         user32.UnregisterHotKey(None, HOTKEY_ID)
@@ -4093,8 +4418,13 @@ def _crear_tirador(api, hwnd, borde, cursor, **posicion):
     _tiradores.append(tirador)
 
 
+def _aplicar_siempre_encima():
+    encima = _marco_normal is not None and _config_visual["sin_bordes_siempre_encima"]
+    ventana.attributes("-topmost", bool(encima))
+
+
 def alternar_sin_bordes(event=None):
-    global _marco_normal, _controles_antes_de_sin_bordes
+    global _marco_normal
     _cerrar_edicion()
     _detener_desplazamiento()
     _soltar_cuadro()
@@ -4106,8 +4436,6 @@ def alternar_sin_bordes(event=None):
         estilo = api.GetWindowLongW(hwnd, -16)
         _cambiar_estilo_marco(api, hwnd, estilo & ~0xC40000)  # WS_CAPTION | WS_THICKFRAME
         _marco_normal = api, hwnd, estilo
-        _controles_antes_de_sin_bordes = bool(frame_panel_superior.winfo_manager())
-        btn_mostrar_flotante.pack_forget()
         ocultar_panel_superior()
         zona_transcripcion.pack_configure(padx=5, pady=5)
         _crear_tirador(api, hwnd, "mover", "fleur", x=0, y=0, relwidth=1, height=5)
@@ -4124,11 +4452,9 @@ def alternar_sin_bordes(event=None):
             tirador.destroy()
         _tiradores.clear()
         zona_transcripcion.pack_configure(padx=20, pady=(5, 15))
-        if _controles_antes_de_sin_bordes:
-            mostrar_panel_superior()
-        else:
-            ocultar_panel_superior()
+        mostrar_panel_superior()
     _distribuir_paneles()
+    _aplicar_siempre_encima()
     _guardar_estado_ventana()
     guardar_configuracion()
     return "break"
@@ -4279,7 +4605,7 @@ def _soltar_cuadro(event=None):
 def _distribuir_paneles():
     vista = _modo_vista()
     compacto = _marco_normal is not None
-    btn_sin_bordes.config(text="Mostrar bordes (F11)" if compacto else "Sin bordes (F11)")
+    btn_sin_bordes.config(text=_con_atajo("Mostrar bordes" if compacto else "Sin bordes", "bordes"))
     for clave, (cuadro, titulo, panel) in _cuadros.items():
         if clave not in CUADROS_POR_VISTA[vista]:
             cuadro.place_forget()
@@ -4389,7 +4715,7 @@ def construir_interfaz_principal():
     global btn_vista, btn_intercambiar, barra_vista, var_tamaño_texto, _duracion_arranque
     global var_interlineado
     global frame_fuente_ref, frame_toggles_ref, frame_panel_superior
-    global btn_mostrar_flotante, btn_sin_bordes
+    global btn_sin_bordes, var_motor_subtitulos, _menu_vistas
     global frame_panel_inferior, label_atajos
     global frame_bienvenida
     global label_bienvenida, label_instrucciones
@@ -4460,7 +4786,7 @@ def construir_interfaz_principal():
                             activebackground="#3A3A3A",
                             activeforeground="white",
                             relief="flat",
-                            command=ocultar_panel_superior)
+                            command=alternar_sin_bordes)
     _registrar_fuente_ui(btn_ocultar, tamaño_offset=-1)
     btn_ocultar.pack(side="right")
 
@@ -4475,7 +4801,8 @@ def construir_interfaz_principal():
     def alternar_traduccion():
         global TRADUCCION_ACTIVA
         TRADUCCION_ACTIVA = var_traduccion.get()
-        chk_traduccion.config(text="🌐 Traducción (F6): ON" if TRADUCCION_ACTIVA else "🌐 Traducción (F6): OFF")
+        rotulo = _con_atajo("🌐 Traducción", "traduccion")
+        chk_traduccion.config(text=f"{rotulo}: {'ON' if TRADUCCION_ACTIVA else 'OFF'}")
 
     chk_traduccion = tk.Checkbutton(frame_toggles_ref,
                                     text="🌐 Traducción (F6): ON",
@@ -4496,7 +4823,8 @@ def construir_interfaz_principal():
     def alternar_puntuacion():
         global PUNTUACION_ACTIVA
         PUNTUACION_ACTIVA = var_puntuacion.get()
-        chk_puntuacion.config(text="✒️ Puntuación (F7): ON" if PUNTUACION_ACTIVA else "✒️ Puntuación (F7): OFF")
+        rotulo = _con_atajo("✒️ Puntuación", "puntuacion")
+        chk_puntuacion.config(text=f"{rotulo}: {'ON' if PUNTUACION_ACTIVA else 'OFF'}")
 
     chk_puntuacion = tk.Checkbutton(frame_toggles_ref,
                                     text="✒️ Puntuación (F7): ON",
@@ -4550,9 +4878,9 @@ def construir_interfaz_principal():
     barra_vista = tk.Frame(frame_panel_superior, bg=_config_visual["fondo_ventana"])
     barra_vista.pack(fill="x", padx=20, pady=(0, 4))
     btn_vista = tk.Button(barra_vista, relief="flat")
-    menu_vistas = tk.Menu(btn_vista, tearoff=False)
-    for vista, tecla in (("unica", "F1"), ("dividida", "F3"), ("separadas", "F4")):
-        menu_vistas.add_command(label=NOMBRES_VISTA[vista], accelerator=tecla,
+    menu_vistas = _menu_vistas = tk.Menu(btn_vista, tearoff=False)
+    for vista in ("unica", "dividida", "separadas"):
+        menu_vistas.add_command(label=NOMBRES_VISTA[vista], accelerator=_tecla_accion(vista),
                                 command=lambda vista=vista: establecer_vista(vista))
     btn_vista.config(command=lambda: menu_vistas.post(
         btn_vista.winfo_rootx(), btn_vista.winfo_rooty() + btn_vista.winfo_height()))
@@ -4677,49 +5005,39 @@ def construir_interfaz_principal():
                             command=limpiar_conversacion)
     _registrar_fuente_ui(btn_limpiar, tamaño_offset=-1)
     btn_limpiar.pack(side="left", padx=(12, 0))
-    btn_mostrar_flotante = tk.Button(ventana,
-                                     text="Mostrar controles",
-                                     bg="#2A2A2A",
-                                     fg="white",
-                                     relief="flat",
-                                     command=mostrar_panel_superior)
-    _registrar_fuente_ui(btn_mostrar_flotante, tamaño_offset=-2)
-    ocultar_panel_superior()
     _restaurar_marco_guardado()
     aplicar_tema_visual()
     _duracion_arranque = time.perf_counter() - _inicio_arranque
     log.info("Interfaz lista en %.2f s (%s).", _duracion_arranque, _perfil_vosk_activo)
 
+    var_motor_subtitulos = tk.BooleanVar(value=_config_visual["motor_subtitulos"])
+    _actualizar_titulo_motor()
+    _rotulos_atajos.update({
+        "fuente": (btn_reiniciar, "🔄 Refrescar"),
+        "limpiar": (btn_limpiar, "Limpiar"),
+        "recursos": (btn_recursos, "Recursos"),
+    })
+    _actualizar_rotulos_atajos()
     combo_fuente.bind("<<ComboboxSelected>>", al_cambiar_fuente)
     btn_reiniciar.config(command=refrescar_lista_dispositivos)
 
     ventana.bind("<ButtonPress-1>", _cerrar_edicion_al_pulsar_fuera, add="+")
-    ventana.bind("<F2>", limpiar_conversacion)
-    ventana.bind("<F1>", lambda event: establecer_vista("unica"))
-    ventana.bind("<F3>", lambda event: establecer_vista("dividida"))
-    ventana.bind("<F4>", lambda event: establecer_vista("separadas"))
-    ventana.bind("<F10>", _cerrar_aplicacion)
-    ventana.bind("<F11>", alternar_sin_bordes)
     ventana.bind("<Escape>", _salir_sin_bordes)
     for tecla in ("Prior", "Next", "Home", "End"):
         ventana.bind(f"<{tecla}>", _desplazar_con_tecla)
-    atajos = {
-        "<space>": cambiar_idioma,
-        "<F5>": lambda event: refrescar_lista_dispositivos(),
-        "<F6>": alternar_traduccion_teclado,
-        "<F7>": alternar_puntuacion_teclado,
-        "<F9>": abrir_recursos,
-    }
+    ventana.bind("<space>", lambda event: _ejecutar_atajo("idioma", event))
+    for tecla in ATAJOS_FUNCION:
+        def ejecutar(event, tecla=tecla):
+            return _ejecutar_atajo(_atajos_activos()[tecla], event)
 
-    def ejecutar_atajo(event, accion):
-        if _edicion is None or event.widget is not _edicion["campo"]:
-            return accion(event)
-
-    for secuencia, accion in atajos.items():
-        ventana.bind(secuencia, lambda event, accion=accion: ejecutar_atajo(event, accion))
+        ventana.bind(f"<{tecla}>", ejecutar)
+        ventana.bind(f"<Shift-{tecla}>", ejecutar)
     registrar_atajo_global()
 
-    ventana.after(0, refrescar_lista_dispositivos)
+    if _config_visual["motor_subtitulos"]:
+        ventana.after(0, _iniciar_lectores_subtitulos)
+    else:
+        ventana.after(0, refrescar_lista_dispositivos)
     ventana.after(TICK_PROCESAR_MS, procesar_audio)
     ventana.after(TICK_WATCHDOG_MS, vigilar_stream)
     ventana.after(TICK_BUFFER_MS, revisar_buffer)
@@ -4729,7 +5047,17 @@ def construir_interfaz_principal():
 # ---------------------------------------------------------------------------
 # Cierre de app
 # ---------------------------------------------------------------------------
-def _cerrar_aplicacion(event=None):
+def _relanzar_terpi():
+    comando = [sys.executable]
+    if not getattr(sys, "frozen", False):
+        comando.extend(("-I", os.path.join(CARPETA_PROGRAMA, "Terpi.py")))
+    opciones = {} if ctypes.windll.kernel32.GetConsoleWindow() else {
+        "creationflags": subprocess.CREATE_NO_WINDOW
+    }
+    subprocess.Popen(comando, cwd=CARPETA_PROGRAMA, **opciones)
+
+
+def _cerrar_aplicacion(event=None, *, reiniciar=False):
     log.info("Cerrando Terpi...")
     try:
         try:
@@ -4743,6 +5071,7 @@ def _cerrar_aplicacion(event=None):
         except Exception:
             pass
 
+        _detener_lectores_subtitulos()
         cerrar_stream()
 
         while not audio_queue.empty():
@@ -4756,6 +5085,8 @@ def _cerrar_aplicacion(event=None):
 
         liberar_atajo_global()
         guardar_configuracion()
+        if reiniciar:
+            _relanzar_terpi()
     except Exception as e:
         log.exception("Error durante el cierre: %s", e)
     finally:

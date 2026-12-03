@@ -42,6 +42,8 @@ foreach ($archivo in @('spe_unigram_64k_lowercase_47lang.model', 'punct_cap_seg_
 
 ## Abrir
 
+Para usar el motor alternativo, activa los subtítulos en directo de Windows en inglés y los subtítulos automáticos de Chrome en español. Abre **Ajustes → Motor y atajos** y activa **Subtítulos de Windows (EN) y Chrome (ES)**, o pulsa **F12** con los atajos predeterminados. Terpi lee ambas ventanas en paralelo mediante UI Automation y usa Argos para traducir los párrafos. Las dependencias de UI Automation están incluidas en `requirements-windows.txt`.
+
 - Con consola, ejecuta `& '.\Iniciar Terpi.cmd'`.
 - Sin consola, ejecuta `& '.\runtime\pythonw.exe' -I '.\Abrir Terpi.pyw'`. También puedes crear un acceso directo a ese comando usando rutas absolutas de tu carpeta.
 

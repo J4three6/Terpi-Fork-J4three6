@@ -1,5 +1,21 @@
 # Cambios de Terpi-Fork-J4three6
 
+## v1.2.0-j4three6.5
+
+### Motor de subtítulos
+
+- **F12**, con la asignación predeterminada, o **Ajustes → Motor y atajos** alterna entre Vosk y los subtítulos de Windows y Chrome. La elección se guarda. Si Terpi arranca en modo subtítulos, carga los modelos Vosk solo cuando se cambia a ese motor.
+- El motor de subtítulos lee **Windows para inglés** y **Chrome para español al mismo tiempo**. Reconoce los títulos localizados **«Subtítulos en directo»** y **«Subtítulos automáticos»**. La barra de título y el estado de Terpi identifican las fuentes.
+- Cada fuente mantiene su propio párrafo. Terpi incorpora correcciones y desplazamientos del subtítulo mientras está abierto, conserva la hora en que detectó el inicio y cierra el párrafo después del intervalo configurado sin cambios de texto. Argos traduce al cerrar el párrafo.
+- En modo subtítulos, cada ventana aporta su propio idioma. Auto ID, Espacio y el atajo de cambio de idioma se reservan para Vosk.
+
+### Atajos y ventana
+
+- **Ajustes → Motor y atajos** permite reasignar **F1–F12** o dejar teclas libres. Al asignar una acción que ya tiene tecla, se intercambian las asignaciones. Por defecto, **F1** abre Vista única, **F2** Vista dividida, **F3** Vistas separadas y **F4** limpia la conversación.
+- **Ocultar** activa directamente **Sin bordes**. Al salir de ese modo reaparecen todos los controles. Se eliminó el estado intermedio de ventana con marco y controles plegados.
+- **Ajustes → Apariencia → Siempre encima en Sin bordes** guarda la preferencia y la aplica solo en ese modo.
+- **Shift + la tecla asignada a Cerrar Terpi** reinicia la aplicación después de guardar la configuración de la ventana. Con la asignación predeterminada es **Shift + F10**. La tecla sola sigue cerrando Terpi.
+
 ## v1.2.0-j4three6.4
 
 ### Ventana y lectura
