@@ -10,9 +10,12 @@ import threading
 import concurrent.futures
 from functools import lru_cache
 import traceback
+import onnxruntime as ort
 import numpy as np
 import pyaudiowpatch as pyaudio
 import tkinter.font as tkfont
+from collections import deque
+from ctypes import wintypes
 from vosk import Model, KaldiRecognizer
 
 try:
@@ -26,9 +29,9 @@ except ImportError:
 # Optimización de CTranslate2 (motor de Argos)
 # ---------------------------------------------------------------------------
 os.environ.setdefault("ARGOS_DEVICE_TYPE", "cpu")
-os.environ.setdefault("ARGOS_INTRA_THREADS", "4")
+os.environ.setdefault("ARGOS_INTRA_THREADS", "2")
 os.environ.setdefault("ARGOS_INTER_THREADS", "1")
-os.environ.setdefault("OMP_NUM_THREADS", "4")
+os.environ.setdefault("OMP_NUM_THREADS", "2")
 os.environ.setdefault("CT2_FORCE_CPU_ISA", "AVX2")
 
 import argostranslate.package
@@ -42,6 +45,45 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 logging.getLogger("argostranslate").setLevel(logging.WARNING)
 
+# ---------------------------------------------------------------------------
+# Clase para SileroVAD
+# ---------------------------------------------------------------------------
+
+class SileroVAD:
+    def __init__(self, ruta_modelo, sample_rate=16000):
+        if sample_rate != 16000:
+            raise ValueError("Silero VAD (v5) solo soporta 16kHz.")
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = HILOS_SILERO_ONNX
+        opts.log_severity_level = 3
+        self._session = ort.InferenceSession(
+            ruta_modelo,
+            providers=["CPUExecutionProvider"],
+            sess_options=opts
+        )
+        self._sample_rate = np.array(sample_rate, dtype=np.int64)
+        self._chunk_size = 512
+        self._context_size = 64
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, self._context_size), dtype=np.float32)
+
+    def reset(self):
+        self._state = np.zeros((2, 1, 128), dtype=np.float32)
+        self._context = np.zeros((1, self._context_size), dtype=np.float32)
+
+    def process(self, audio_int16):
+        if len(audio_int16) != self._chunk_size:
+            raise ValueError(f"Se esperaban {self._chunk_size} muestras.")
+        audio_f32 = audio_int16.astype(np.float32) / 32768.0
+        audio_f32 = audio_f32.reshape(1, -1)
+        input_with_context = np.concatenate([self._context, audio_f32], axis=1)
+        self._context = audio_f32[:, -self._context_size:]
+        output, self._state = self._session.run(
+            None,
+            {"input": input_with_context, "sr": self._sample_rate, "state": self._state}
+        )
+        return float(output[0][0])
 
 # ---------------------------------------------------------------------------
 # Manejo de excepciones fatales
@@ -88,18 +130,34 @@ DEBUG_TEXTO = False
 CONFIANZA_MINIMA = 0.3
 PALABRAS_VACIAS = {"the", "a", "an", "of", "to", "in", "at", "on"}
 MIN_PALABRAS_CONFIRMAR = 4
-TIMEOUT_FLUSH_SEG = 2.0
+TIMEOUT_FLUSH_SEG = 0.75
 BLOQUES_POR_CICLO = 5
 TICK_PROCESAR_MS = 10
 TICK_WATCHDOG_MS = 2000
-TICK_BUFFER_MS = 500
+TICK_BUFFER_MS = 100
 TIMEOUT_STREAM_SEG = 5
 CODIGO_ARGOS = {"INGLÉS": "en", "ESPAÑOL": "es"}
 CACHE_TRADUCCIONES = 3000
 MIN_PALABRAS_PUNTUAR = 4
-HILOS_PROCESAMIENTO = 1
+HILOS_PROCESAMIENTO = 2
+HILOS_CLASIFICACION = 1
+HILOS_VOXLINGUA_ONNX = 2
+HILOS_SILERO_ONNX = 1
+VL_BUFFER_SEG = 2.0
+VL_MIN_AUDIO_SEG = 2.0
+VL_INTERVALO_SEG = 0.75
+VL_CONFIANZA_MINIMA = 0.65
 
-VERSION_TERPI = "1.0.0"
+BUFFER_RECUPERACION_SEG = 5.0
+SILENCIO_FIN_TURNO_SEG = 0.5
+
+HOTKEY_ID = 1
+VK_F8 = 0x77
+WM_HOTKEY =0x0312
+WM_QUIT = 0x0012
+MOD_NOREPEAT = 0x4000
+
+VERSION_TERPI = "1.1.0"
 LICENCIA_TERPI = "GPL-3.0"
 
 URL_GITHUB = "https://github.com/fizzyrox00-art/transcriptor-for-terps"
@@ -262,6 +320,7 @@ _config_visual = {
     "color_boton_fg": "white",
     "color_boton_active": "#3a3a3a",
     "geometria_ventana": "900x650+100+50",
+    "deteccion_automatica_idioma": True,
 }
 
 
@@ -291,6 +350,7 @@ def cargar_configuracion():
     _config_visual.setdefault("color_boton_active", "#3A3A3A")
     _config_visual.setdefault("geometria_ventana", "900x650+100+50")
     _config_visual.setdefault("tamaño_ui", 11)
+    _config_visual.setdefault("deteccion_automatica_idioma", True)
 
 
 def guardar_configuracion():
@@ -332,6 +392,12 @@ _info_completa_ref = None
 titulo_carga = None
 mensaje_carga = None
 gif_carga = None
+frame_panel_superior = None
+frame_panel_inferior = None
+label_atajos = None
+frame_bienvenida = None
+label_bienvenida = None
+label_instrucciones = None
 
 
 # ---------------------------------------------------------------------------
@@ -493,10 +559,21 @@ historial = []
 _buffer_frase = ""
 _ultimo_flush = time.time()
 _idioma_buffer = None
+_buffer_recuperacion = deque()
+_bytes_recuperacion = 0
+
+_generacion_clasificador = 0
+
+_turno_en_validacion = False
+_textos_provisionales = []
+
+_muestras_silencio = 0
+
 _ultimo_parcial = ""
 audio_queue = queue.Queue(maxsize=MAX_COLA_AUDIO)
 cola_ui = queue.Queue()
-_executor = concurrent.futures.ThreadPoolExecutor(max_workers=HILOS_PROCESAMIENTO)
+_executor = concurrent.futures.ThreadPoolExecutor(max_workers=HILOS_PROCESAMIENTO, thread_name_prefix="PostProcesamiento")
+_executor_voxlingua = concurrent.futures.ThreadPoolExecutor(max_workers=HILOS_CLASIFICACION, thread_name_prefix="VoxLingua")
 stream_actual = {
     "stream": None,
     "pyaudio": None,
@@ -509,6 +586,22 @@ _dispositivos_cache = []
 _primera_carga = True
 _estadisticas_cache = {"hits": 0, "misses": 0}
 
+_sesion_voxlingua = None
+_mapa_idiomas = {}
+_buffer_idioma = np.array([], dtype=np.int16)
+_ultimo_intento_clasificar = 0.0
+
+_vad_silero = None
+_buffer_vad = np.array([], dtype=np.int16)
+_umbral_voz = 0.5
+_clasificando_idioma = False
+_en_intervencion = False
+
+_hotkey_registrado = False
+_hotkey_thread = None
+_hotkey_thread_id = None
+
+
 
 # ---------------------------------------------------------------------------
 # Lógica de procesamiento
@@ -516,6 +609,30 @@ _estadisticas_cache = {"hits": 0, "misses": 0}
 def _normalizar_palabra(p):
     return p.strip(".,?!;:\"-—–()[]{}«»“”‘’¿¡").lower()
 
+def iniciar_turno_provisional():
+    global _turno_en_validacion
+    global _buffer_idioma
+    global _generacion_clasificador
+    global _ultimo_intento_clasificar
+    _generacion_clasificador += 1
+    _flush_buffer(forzar=True)
+    _turno_en_validacion = True
+    _textos_provisionales.clear()
+    limpiar_audio_recuperacion()
+    _buffer_idioma = np.array([], dtype=np.int16)
+    _ultimo_intento_clasificar = 0.0
+
+    log.info("Inicio de intervención provisional")
+
+def confirmar_turno_provisional():
+    global _turno_en_validacion
+    _turno_en_validacion = False
+    for contenido in _textos_provisionales:
+        _confirmar_con_buffer(contenido)
+    _textos_provisionales.clear()
+
+    limpiar_audio_recuperacion()
+    actualizar_texto_parcial()
 
 def puntuar(texto_original):
     if not PUNTUACION_ACTIVA or _puntuador is None:
@@ -559,10 +676,12 @@ def _traducir_cacheado(texto_original, from_code, to_code):
         return None
 
 
-def traducir(texto_original):
+def traducir(texto_original, idioma_origen):
     if not TRADUCCION_ACTIVA:
         return None
-    from_code = CODIGO_ARGOS.get(IDIOMA)
+    from_code = CODIGO_ARGOS.get(idioma_origen)
+    if from_code not in ("en", "es"):
+        return None
     to_code = "es" if from_code == "en" else "en"
     info_antes = _traducir_cacheado.cache_info()
     resultado = _traducir_cacheado(texto_original, from_code, to_code)
@@ -571,6 +690,7 @@ def traducir(texto_original):
         _estadisticas_cache["hits"] += 1
     else:
         _estadisticas_cache["misses"] += 1
+
     return resultado
 
 
@@ -605,6 +725,19 @@ def listar_loopbacks_disponibles():
 
     resultado.sort(key=lambda d: not d["es_defecto"])
     return resultado
+
+def _remuestrear_a_16k(audio_np, sr_original):
+
+    if sr_original == 16000:
+        return audio_np.astype(np.int16)
+    try:
+        n_salida = int(len(audio_np) * 16000 / sr_original)
+        indices = np.linspace(0, len(audio_np) - 1, n_salida)
+        audio_16k = np.interp(indices, np.arange(len(audio_np)), audio_np)
+        return audio_16k.astype(np.int16)
+    except Exception as e:
+        log.warning("Error remuestreando audio: %s", e)
+        return audio_np
 
 
 def preparar_reconocedores(sr):
@@ -739,6 +872,7 @@ def _renderizar_todo():
                        tk.LEFT)
     texto.config(state="disabled")
     texto.see("end")
+    actualizar_bienvenida()
 
 
 def mostrar_parcial(contenido):
@@ -756,9 +890,24 @@ def mostrar_parcial(contenido):
                      "parcial")
     texto.config(state="disabled")
     texto.see("end")
+    actualizar_bienvenida()
 
+def actualizar_texto_parcial():
+    partes = []
+
+    if _buffer_frase:
+        partes.append(_buffer_frase)
+    if _turno_en_validacion:
+        partes.extend(_textos_provisionales)
+    if _ultimo_parcial:
+        partes.append(_ultimo_parcial)
+
+    contenido = " ".join(partes).strip()
+
+    mostrar_parcial(contenido)
 
 def mostrar_final(contenido):
+    ocultar_bienvenida()
     _, prefijo = _etiqueta_y_prefijo(IDIOMA)
     etiqueta_orig = "ingles" if IDIOMA == "INGLÉS" else "español"
     texto.config(state="normal")
@@ -790,12 +939,16 @@ def mostrar_final(contenido):
 def _procesar_entrada(entrada):
     try:
         contenido = entrada["contenido_crudo"]
+        idioma_origen = entrada["idioma_origen"]
         texto_puntuado = puntuar(contenido)
-        trad = traducir(texto_puntuado)
+        trad = traducir(texto_puntuado, idioma_origen)
+
     except Exception as e:
         log.warning("Error procesando entrada: %s", e)
         return
-    cola_ui.put(("aplicar_resultado", entrada, texto_puntuado, trad))
+
+    cola_ui.put((
+        "aplicar_resultado", entrada, texto_puntuado, trad))
 
 
 def _aplicar_resultado(entrada, texto_puntuado, trad):
@@ -919,6 +1072,7 @@ def al_cambiar_fuente(event=None):
         label_estado.config(text=f"❌ Error: {e}")
 
 
+
 def cambiar_idioma(event):
     global IDIOMA, _ultimo_parcial
     texto_pendiente = flush_reconocedor_actual()
@@ -930,6 +1084,7 @@ def cambiar_idioma(event):
 
     if texto_pendiente:
         _confirmar_con_buffer(texto_pendiente)
+        _flush_buffer(forzar=True)
     _ultimo_parcial = ""
 
     if IDIOMA == "INGLÉS":
@@ -942,6 +1097,166 @@ def cambiar_idioma(event):
     texto.config(state="normal")
     texto.delete("parcial_inicio", "end")
     texto.config(state="disabled")
+
+def _ruta_asset(relativa):
+    ruta_externa = os.path.join(CARPETA_PROGRAMA, relativa)
+    if os.path.exists(ruta_externa):
+        return ruta_externa
+    if getattr(sys, "frozen", False):
+        ruta_bundle = os.path.join(sys._MEIPASS, relativa)
+        if os.path.exists(ruta_bundle):
+            return ruta_bundle
+    return ruta_externa
+
+def _cargar_vad():
+    global _vad_silero
+    ruta = _ruta_asset("assets/voice recon models/silero_vad.onnx")
+    if not os.path.exists(ruta):
+        log.warning("Silero VAD no encontrado: %s", ruta)
+        return
+    try:
+        _vad_silero = SileroVAD(ruta)
+        log.info("Silero VAD cargado")
+    except Exception as e:
+        log.error("Error cargando Silero VAD: %s", e)
+        _vad_silero = None
+
+def _cargar_voxlingua():
+    global _sesion_voxlingua, _mapa_idiomas
+    if _sesion_voxlingua is not None:
+        return
+    ruta_modelo = _ruta_asset(os.path.join("assets", "voice recon models", "voxlingua107.onnx"))
+    ruta_labels = _ruta_asset(os.path.join("assets", "voice recon models", "lang_map.json"))
+    if not os.path.exists(ruta_modelo):
+        log.warning("Modelo VoxLingua107 no encontrado: %s", ruta_modelo)
+        return
+    try:
+        opts = ort.SessionOptions()
+
+        opts.intra_op_num_threads = HILOS_VOXLINGUA_ONNX
+        opts.inter_op_num_threads = 1
+        opts.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+
+        _sesion_voxlingua = ort.InferenceSession(ruta_modelo, sess_options=opts, providers=["CPUExecutionProvider"])
+        if os.path.exists(ruta_labels):
+            with open(ruta_labels, "r", encoding="utf-8") as f:
+                _mapa_idiomas = json.load(f)
+        else:
+            log.warning("Labels de VoxLingua107 no encontrados: %s", ruta_labels)
+        log.info("VoxLingua107 cargado (%d idiomas)", len(_mapa_idiomas))
+    except Exception as e:
+        log.error("Error cargando VoxLingua107: %s", e)
+        _sesion_voxlingua = None
+
+
+def _clasificar_idioma(audio_np):
+    if _sesion_voxlingua is None:
+        _cargar_voxlingua()
+        if _sesion_voxlingua is None:
+            return None, 0.0
+    try:
+        if audio_np.dtype != np.float32:
+            audio_float = audio_np.astype(np.float32) / 32768.0
+        else:
+            audio_float = audio_np
+        input_name = _sesion_voxlingua.get_inputs()[0].name
+        salida = _sesion_voxlingua.run(None, {input_name: audio_float.reshape(1, -1)})[0]
+
+        logits = salida[0]
+        logits_estables = logits - np.max(logits)
+        exp_logits = np.exp(logits_estables)
+        probabilidades = exp_logits / np.sum(exp_logits)
+        
+        indice = int(np.argmax(salida))
+        confianza = float(probabilidades[indice])
+        
+        entrada = _mapa_idiomas.get(str(indice), _mapa_idiomas.get(indice, {}))
+        if isinstance(entrada, dict):
+            idioma = entrada.get("iso", "unknown")
+        else:
+            idioma = entrada
+        return idioma, confianza
+    except Exception as e:
+        log.warning("Error clasificando idioma: %s", e)
+        return None, 0.0
+
+
+def _tarea_clasificar_idioma(audio_np, generacion):
+    global _clasificando_idioma
+
+    try:
+        inicio = time.perf_counter()
+        idioma, confianza = _clasificar_idioma(audio_np)
+        duracion = (
+            time.perf_counter() - inicio
+        ) * 1000
+        log.info("VoxLingua: idioma=%s | confianza=%.2f | " "inferencia=%.1f ms", idioma, confianza, duracion)
+
+        cola_ui.put(("resultado_clasificacion", idioma, confianza, generacion))
+
+    except Exception:
+        log.exception("Error en VoxLingua")
+
+    finally:
+        _clasificando_idioma = False
+
+
+def _cambiar_idioma_por_clasificador(idioma_detectado):
+    global IDIOMA
+    nuevo = "INGLÉS" if idioma_detectado == "en" else "ESPAÑOL"
+    if nuevo == IDIOMA:
+        return
+    cambiar_idioma(None)
+
+def gestionar_resultado_clasificacion(idioma, confianza):
+    if idioma not in ("en", "es"):
+        return
+    if confianza < VL_CONFIANZA_MINIMA:
+        return
+    nuevo_idioma = ("INGLÉS" if idioma == "en" else "ESPAÑOL")
+
+    if nuevo_idioma == IDIOMA:
+        if _turno_en_validacion:
+            confirmar_turno_provisional()
+    else:
+        corregir_idioma_automatico(nuevo_idioma)
+
+def corregir_idioma_automatico(nuevo_idioma):
+    global IDIOMA, _ultimo_parcial
+    global _turno_en_validacion
+    global _buffer_idioma
+    global _generacion_clasificador
+
+    rec_nuevo = _reconocedores.get(nuevo_idioma)
+
+    if rec_nuevo is None:
+        return
+    bloques = list(_buffer_recuperacion)
+    log.info("Correción automática: %s ➡ %s" "Audio recuperado: %.2f segundos", IDIOMA, nuevo_idioma, sum(len(b) for b in bloques) / (SR_ACTUAL * 2))
+    _generacion_clasificador += 1
+    _flush_buffer(forzar=True)
+    rec_anterior = _reconocedores.get(IDIOMA)
+
+    if rec_anterior is not None:
+        rec_anterior.Reset()
+
+    _textos_provisionales.clear()
+    _ultimo_parcial = ""
+    mostrar_parcial("")
+    IDIOMA = nuevo_idioma
+
+    ventana.title("[EN] Terpi" if IDIOMA == "INGLÉS" else "[ES] Terpi")
+
+    rec_nuevo.Reset()
+    _turno_en_validacion = False
+    _buffer_idioma = np.array([], dtype=np.int16)
+    limpiar_audio_recuperacion()
+
+    for bloque in bloques:
+        procesar_bloque_vosk(rec_nuevo, bloque)
+        
+
 
 
 def limpiar_conversacion(event):
@@ -964,48 +1279,145 @@ def alternar_puntuacion_teclado(event=None):
     var_puntuacion.set(not var_puntuacion.get())
     alternar_puntuacion()
 
+def guardar_audio_recuperacion(data):
+    global _bytes_recuperacion
+    _buffer_recuperacion.append(data)
+    _bytes_recuperacion += len(data)
+
+    max_bytes = int(SR_ACTUAL * 2 * BUFFER_RECUPERACION_SEG)
+    while (_bytes_recuperacion > max_bytes and _buffer_recuperacion):
+        bloque = _buffer_recuperacion.popleft()
+        _bytes_recuperacion -= len(bloque)
+
+def limpiar_audio_recuperacion():
+    global _bytes_recuperacion
+    _buffer_recuperacion.clear()
+    _bytes_recuperacion = 0
+
+def establecer_deteccion_automatica(activo):
+    global _generacion_clasificador
+    global _buffer_idioma, _buffer_vad
+    global _ultimo_intento_clasificar
+    global _turno_en_validacion
+    global _muestras_silencio
+
+    _generacion_clasificador += 1
+    _config_visual["deteccion_automatica_idioma"] = activo
+    _buffer_idioma = np.array([], dtype=np.int16)
+    _buffer_vad = np.array([], dtype=np.int16)
+    _ultimo_intento_clasificar = 0.0
+    _muestras_silencio = 0
+
+    limpiar_audio_recuperacion()
+
+    if _vad_silero is not None:
+        _vad_silero.reset()
+
+    if not activo:
+        _turno_en_validacion = False
+        for contenido in _textos_provisionales:
+            _confirmar_con_buffer(contenido)
+        _textos_provisionales.clear()
+
+    guardar_configuracion()
+    log.info("Detección automática: %s", "ON" if activo else "OFF")
+
+def procesar_bloque_vosk(rec, data):
+    global _ultimo_parcial
+
+    if rec.AcceptWaveform(data):
+        resultado = json.loads(rec.Result())
+        texto_final = resultado.get("text", "").strip()
+        _ultimo_parcial = ""
+
+        if texto_final and not es_alucinacion(texto_final, resultado):
+            recibir_texto_vosk(texto_final)
+
+    else:
+        parcial = json.loads(rec.PartialResult())
+        _ultimo_parcial = parcial.get("partial", "")
+
+    actualizar_texto_parcial()             
+
 
 def procesar_audio():
-    global _ultimo_parcial
+    global _buffer_idioma, _ultimo_intento_clasificar
+    global _buffer_vad, _clasificando_idioma
+    global _muestras_silencio, _en_intervencion
+
     try:
-        rec = _reconocedores.get(IDIOMA)
-        if rec is not None:
-            for _ in range(BLOQUES_POR_CICLO):
-                try:
-                    data = audio_queue.get_nowait()
-                except queue.Empty:
-                    break
+        for _ in range(BLOQUES_POR_CICLO):
+            rec = _reconocedores.get(IDIOMA)
+            if rec is None:
+                break
 
-                if rec.AcceptWaveform(data):
-                    rec.AcceptWaveform(b"")
-                    try:
-                        resultado = json.loads(rec.FinalResult())
-                    except Exception:
-                        continue
-                    texto_final = resultado.get("text", "").strip()
+            try:
+                data = audio_queue.get_nowait()
+            except queue.Empty:
+                break
 
-                    if _ultimo_parcial:
-                        if len(_ultimo_parcial.split()) > len(texto_final.split()):
-                            texto_final = _ultimo_parcial
-                    _ultimo_parcial = ""
+            modo_auto = (
+                _config_visual.get("deteccion_automatica_idioma", True) and _sesion_voxlingua is not None and _vad_silero is not None)
 
-                    if texto_final and not es_alucinacion(texto_final, resultado):
-                        _confirmar_con_buffer(texto_final)
-                else:
-                    try:
-                        parcial = json.loads(rec.PartialResult())
-                    except Exception:
-                        continue
-                    texto_parcial = parcial.get("partial", "")
-                    if texto_parcial:
-                        _ultimo_parcial = texto_parcial
-                        mostrar_parcial(texto_parcial)
+            if modo_auto:
+                audio_np = np.frombuffer(data, dtype=np.int16)
+                audio_16k = _remuestrear_a_16k(audio_np, SR_ACTUAL)
+                _buffer_vad = np.concatenate([_buffer_vad, audio_16k])
+
+                while len(_buffer_vad) >= 512:
+                    chunk_vad = _buffer_vad[:512]
+                    _buffer_vad = _buffer_vad[512:]
+                    prob_voz = _vad_silero.process(chunk_vad)
+
+                    if prob_voz > _umbral_voz:
+                        if not _en_intervencion:
+                            _en_intervencion = True
+                            if not _turno_en_validacion:
+                                iniciar_turno_provisional()
+
+                        _muestras_silencio = 0
+
+                        if _turno_en_validacion:
+                            _buffer_idioma = np.concatenate([_buffer_idioma, chunk_vad])
+                            max_samples = int(16000 * VL_BUFFER_SEG)
+
+                            _buffer_idioma = (_buffer_idioma[-max_samples:])
+
+                    else:
+                        _muestras_silencio += 512
+                        if _muestras_silencio >= int(16000 * SILENCIO_FIN_TURNO_SEG):
+                            _en_intervencion = False
+
+                if _turno_en_validacion:
+                    guardar_audio_recuperacion(data)
+                    ahora = time.monotonic()
+
+                    if (
+                        len(_buffer_idioma) >= int(16000 * VL_MIN_AUDIO_SEG) and ahora - _ultimo_intento_clasificar >= VL_INTERVALO_SEG and not _clasificando_idioma):
+                        _ultimo_intento_clasificar = ahora
+                        _clasificando_idioma = True
+                        _executor_voxlingua.submit(_tarea_clasificar_idioma, _buffer_idioma.copy(), _generacion_clasificador)
+
+            procesar_bloque_vosk(rec, data)
+
+            if _turno_en_validacion:
+                if _bytes_recuperacion >= int(SR_ACTUAL * 2* (BUFFER_RECUPERACION_SEG - 0.2)):
+
+                    log.info("Timeout de clasificación. " "Conservando idioma actual.")
+
+                    confirmar_turno_provisional()
+
     except Exception as e:
-        log.exception("Error en procesar_audio: %s", e)
+        log.exception(
+            "Error en procesar_audio: %s", e
+        )
+
     finally:
-        ventana.after(TICK_PROCESAR_MS, procesar_audio)
+        ventana.after(
+            TICK_PROCESAR_MS, procesar_audio
+        )
 
-
+        
 def _procesar_cola_ui():
     try:
         for _ in range(20):
@@ -1013,7 +1425,6 @@ def _procesar_cola_ui():
                 msg = cola_ui.get_nowait()
             except queue.Empty:
                 break
-
             tipo = msg[0]
             if tipo == "aplicar_resultado":
                 _, entrada, texto_puntuado, trad = msg
@@ -1021,12 +1432,30 @@ def _procesar_cola_ui():
                     _aplicar_resultado(entrada, texto_puntuado, trad)
                 except Exception as e:
                     log.exception("Error aplicando resultado: %s", e)
+
+            elif tipo == "resultado_clasificacion":
+                _, idioma, confianza, generacion = msg
+                if (generacion == _generacion_clasificador and _config_visual.get("deteccion_automatica_idioma", True)):
+                    gestionar_resultado_clasificacion(idioma, confianza)
+            elif tipo == "cambiar_idioma_manual":
+                cambiar_idioma(None)
             else:
                 log.warning("Mensaje UI desconocido: %r", tipo)
+
     except Exception as e:
-        log.exception("Error en _procesar_cola_ui: %s", e)
+        log.exception(
+            "Error en _procesar_cola_ui: %s", e
+        )
+
     finally:
         ventana.after(50, _procesar_cola_ui)
+
+
+def recibir_texto_vosk(contenido):
+    if (_config_visual.get("deteccion_automatica_idioma", True) and _turno_en_validacion):
+        _textos_provisionales.append(contenido)
+    else:
+        _confirmar_con_buffer(contenido)
 
 
 def vigilar_stream():
@@ -1053,8 +1482,19 @@ def actualizar_mensaje(texto_nuevo):
 def _cargar_modelos_bg():
     for idioma, ruta in RUTAS_MODELOS.items():
         if _modelos[idioma] is None:
-            actualizar_mensaje(f"Ami está buscando su diccionario en {idioma.lower()}...")
-            _modelos[idioma] = Model(ruta)
+            actualizar_mensaje(f"Ami está comprobando su diccionario en {idioma.lower()}...")
+
+            if not os.path.isdir(ruta):
+                raise FileNotFoundError(f"No se encontró el modelo de {idioma.lower()}.")
+
+            try:
+                _modelos[idioma] = Model(ruta)
+
+            except Exception as e:
+                raise RuntimeError(f"No se pudo cargar el modelo de {idioma.lower()}. \n"
+                    "Comprueba que todos los archivos se hayan extraído correctamente.") from e
+
+            log.info("Modelo de %s cargado correctamente.", idioma)
 
 
 def _cargar_traduccion_bg():
@@ -1099,12 +1539,13 @@ def proceso_de_carga():
     try:
         _cargar_modelos_bg()
         _cargar_traduccion_bg()
+        _cargar_voxlingua()
         _cargar_puntuador_bg()
+        _cargar_vad()
         ventana.after(0, construir_interfaz_principal)
     except Exception as e:
         log.exception("Error fatal durante la carga: %s", e)
-        ventana.after(0, lambda: mensaje_carga.config(text="Error al cargar. Revisa la consola."))
-
+        actualizar_mensaje(f"Ami encontró un problema:\n\n{e}")
 
 # ---------------------------------------------------------------------------
 # Apariencia
@@ -1304,6 +1745,8 @@ def forzar_redibujado_texto():
     texto.config(state="disabled")
     texto.see("end")
 
+    actualizar_texto_parcial()
+
 
 def aplicar_tema_visual():
     global _config_visual
@@ -1321,6 +1764,11 @@ def aplicar_tema_visual():
         frame_toggles_ref.configure(bg=_config_visual["fondo_ventana"])
     if frame_panel_superior:
         frame_panel_superior.configure(bg=_config_visual["fondo_ventana"])
+    if frame_panel_inferior:
+        frame_panel_inferior.configure(bg=_config_visual["fondo_ventana"])
+    if label_atajos:
+        label_atajos.configure(bg=_config_visual["fondo_ventana"],
+                               fg=_config_visual["color_boton_fg"])
 
     if _config_visual["modo_vision_cansada"]:
         fondo_txt = "#2A2A2A"
@@ -1378,6 +1826,17 @@ def aplicar_tema_visual():
                         foreground=col_parcial)
     
     texto.configure(font=(fuente_texto_actual, tamaño))
+
+    if frame_bienvenida is not None:
+        frame_bienvenida.configure(bg=fondo_txt)
+
+    if label_bienvenida is not None:
+        label_bienvenida.configure(bg=fondo_txt,
+                                   fg=col_ingles)
+
+    if label_instrucciones is not None:
+        label_instrucciones.configure(bg=fondo_txt,
+                                      fg=col_parcial)
 
     _aplicar_colores_botones(ventana)
     if ventana_ajustes_ref is not None and ventana_ajustes_ref.winfo_exists():
@@ -1474,6 +1933,7 @@ def aplicar_tema_predefinido(nombre_tema):
         _config_visual.update(tema)
         guardar_configuracion()
         aplicar_tema_visual()
+
 
 
 # ---------------------------------------------------------------------------
@@ -1750,7 +2210,7 @@ def abrir_ventana_ajustes():
     actualizar_preview_widget()
 
     # -----------------------------------------------------------------------
-    # PESTAÑA 2: Tipografía (slider arriba, dos columnas abajo)
+    # PESTAÑA 2: Tipografía
     # -----------------------------------------------------------------------
     tab_tipografia = tk.Frame(notebook,
                               bg="#121212")
@@ -2049,6 +2509,22 @@ def abrir_ventana_ajustes():
     _registrar_fuente_ui(chk_dalt_aa, tamaño_offset=-1)
     chk_dalt_aa.pack(pady=2)
 
+    var_deteccion_idioma = tk.BooleanVar(value=_config_visual.get("deteccion_automatica_idioma", True))
+    chk_deteccion = tk.Checkbutton(tab_accesibilidad,
+                                   text="Detección automática de idioma",
+                                   variable=var_deteccion_idioma,
+                                   command=lambda: [
+                                       _config_visual.update({"deteccion_automatica_idioma": var_deteccion_idioma.get()}),
+                                       guardar_configuracion()
+                                   ],
+                                   bg="#121212",
+                                   fg="white",
+                                   selectcolor="#2A2A2A",
+                                   activebackground="#121212",
+                                   activeforeground="white")
+    _registrar_fuente_ui(chk_deteccion, tamaño_offset=-1)
+    chk_deteccion.pack(pady=2)
+
     actualizar_preview_widget()
     guardar_configuracion()
 
@@ -2312,6 +2788,11 @@ def abrir_info_completa():
         ("Jost", "Owen Earl", "Fuente de la interfaz", "OFL"),
         ("VT323", "Peter Hull", "Fuente del tema Cassette Futurism", "OFL"),
         ("Merriweather", "Eben Sorkin", "Fuente del área de texto", "OFL"),
+        ("VoxLingua107", "Autores originales: Jörgen Valk y Tanel Alumäe (SpeechBrain)", "Clasificador de voz", "CC BY 4.0"),
+        ("VoxLingua107", "Conversion y optimización ONNX: Christopher Thompson (Vernacula)", "Clasificador de voz", "Apache 2.0"),
+        ("Silero VAD", "Silero Team", "Modelo de detección de actividad vocal", "MIT"),
+        ("ONNX Runtime", "Microsoft y coolaboradores", "Motor de inferencia local para modelos de IA", "MIT"),
+        ("Terpi utiliza el modelo ONNX sin modificaciones", "", "", "")
     ]:
         fila = tk.Frame(inner,
                         bg="#121212")
@@ -2522,10 +3003,35 @@ def abrir_info_completa():
 # ---------------------------------------------------------------------------
 # Construcción de la UI
 # ---------------------------------------------------------------------------
+def mostrar_bienvenida():
+    if frame_bienvenida is not None:
+        if not frame_bienvenida.winfo_manager():
+            frame_bienvenida.place(relx=0.5,
+                                   rely=0.5,
+                                   anchor="center",
+                                   relwidth=0.9)
+            
+def ocultar_bienvenida():
+    if frame_bienvenida is not None:
+        frame_bienvenida.place_forget()
+
+def actualizar_bienvenida():
+    if frame_bienvenida is None:
+        return
+
+    if texto.get("1.0", "end-1c").strip():
+        ocultar_bienvenida()
+    else:
+        mostrar_bienvenida()
 def ocultar_panel_superior():
     frame_panel_superior.pack_forget()
     label_estado.pack_forget()
-    btn_mostrar_flotante.place(relx=1.0, rely=0.0, x=-10, y=10, anchor="ne")
+    frame_panel_inferior.pack_forget()
+    btn_mostrar_flotante.place(relx=1.0,
+                               rely=0.0,
+                               x=-10,
+                               y=10,
+                               anchor="ne")
 
 
 def mostrar_panel_superior():
@@ -2533,10 +3039,16 @@ def mostrar_panel_superior():
     frame_panel_superior.pack(fill="x",
                               padx=0,
                               pady=0,
-                              before=texto)
+                              before=scroll_texto)
     label_estado.pack(anchor="w",
                       padx=20,
                       before=texto)
+
+    frame_panel_inferior.pack(side="bottom",
+                              fill="x",
+                              padx=20,
+                              pady=(0, 8),
+                              before=scroll_texto)
 
 
 def alternar_panel_superior():
@@ -2545,12 +3057,71 @@ def alternar_panel_superior():
     else:
         mostrar_panel_superior()
 
+def registrar_atajo_global():
+    global _hotkey_thread
+
+    if _hotkey_thread is not None:
+        if _hotkey_thread.is_alive():
+            return
+
+    _hotkey_thread = threading.Thread(target=_bucle_atajo_global, name="AtajoGlobal", daemon=True)
+
+    _hotkey_thread.start()
+
+def _bucle_atajo_global():
+    global _hotkey_registrado
+    global _hotkey_thread_id
+
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
+    _hotkey_thread_id = (ctypes.windll.kernel32.GetCurrentThreadId())
+
+    mensaje = wintypes.MSG()
+
+    _hotkey_registrado = bool(user32.RegisterHotKey( None, HOTKEY_ID, MOD_NOREPEAT, VK_F8))
+
+    if not _hotkey_registrado:
+        log.warning( "No se pudo registrar F8. Error: %d", ctypes.get_last_error())
+        _hotkey_thread_id = None
+        return
+
+    log.info("Atajo global F8 registrado")
+
+    try:
+        while True:
+            resultado = user32.GetMessageW( ctypes.byref(mensaje), None, 0, 0)
+            if resultado == 0:
+                break
+            if resultado == -1:
+                log.error("Error en GetMessageW")
+                break
+
+            if (mensaje.message == WM_HOTKEY and mensaje.wParam == HOTKEY_ID):
+                log.info("Pulsación global F8 detectada")
+                cola_ui.put(("cambiar_idioma_manual",))
+
+    finally:
+        user32.UnregisterHotKey(None, HOTKEY_ID)
+        _hotkey_registrado = False
+        _hotkey_thread_id = None
+
+        log.info("Atajo global liberado")
+
+def liberar_atajo_global():
+    if _hotkey_thread_id is not None:
+        ctypes.windll.user32.PostThreadMessageW(_hotkey_thread_id, WM_QUIT, 0, 0)
+
+    if _hotkey_thread is not None:
+        _hotkey_thread.join(timeout=1.0)
 
 def construir_interfaz_principal():
     global combo_fuente, btn_reiniciar, var_traduccion, chk_traduccion
     global var_puntuacion, chk_puntuacion, label_estado, texto, scroll_texto
     global frame_fuente_ref, frame_toggles_ref, frame_panel_superior
     global btn_mostrar_flotante
+    global frame_panel_inferior, label_atajos
+    global frame_bienvenida
+    global label_bienvenida, label_instrucciones
+    
     if titulo_carga is not None:
         titulo_carga.destroy()
     if mensaje_carga is not None:
@@ -2611,7 +3182,7 @@ def construir_interfaz_principal():
     btn_ajustes.pack(side="left", padx=(10, 0))
 
     btn_ocultar = tk.Button(frame_fuente_ref,
-                            text="👁 Ocultar (F8)",
+                            text="👁 Ocultar",
                             bg="#2A2A2A",
                             fg="white",
                             activebackground="#3A3A3A",
@@ -2669,6 +3240,27 @@ def construir_interfaz_principal():
     _registrar_fuente_ui(chk_puntuacion, tamaño_offset=-1)
     chk_puntuacion.pack(side="left")
 
+    var_auto_id = tk.BooleanVar(value=_config_visual.get("deteccion_automatica_idioma", True))
+
+    def alternar_auto_id():
+        activo = var_auto_id.get()
+        establecer_deteccion_automatica(activo)
+        chk_auto_id.config(text="Auto ID: ON" if activo else "Auto ID: OFF")
+    chk_auto_id = tk.Checkbutton(frame_toggles_ref,
+                                 text="Auto ID: ON" if var_auto_id.get() else "Auto ID: OFF",
+                                 variable=var_auto_id,
+                                 command=alternar_auto_id,
+                                 bg=_config_visual["fondo_ventana"],
+                                 fg="#BBBBBB",
+                                 activebackground=_config_visual["fondo_ventana"],
+                                 activeforeground="white",
+                                 selectcolor="#2A2A2A",
+                                 relief="flat",
+                                 highlightthickness=0)
+
+    _registrar_fuente_ui(chk_auto_id, tamaño_offset=-1)
+    chk_auto_id.pack(side="left", padx=(12,0))
+
     label_estado = tk.Label(ventana,
                             text="",
                             bg=_config_visual["fondo_ventana"],
@@ -2676,10 +3268,31 @@ def construir_interfaz_principal():
     _registrar_fuente_ui(label_estado, tamaño_offset=-1)
     label_estado.pack(anchor="w", padx=20)
 
+    #  Barra inferior
+
+    frame_panel_inferior = tk.Frame(ventana, bg=_config_visual["fondo_ventana"])
+    frame_panel_inferior.pack(side="bottom",
+        fill="x",
+        padx=20,
+        pady=(0, 8))
+    label_atajos = tk.Label(frame_panel_inferior, text=("F2: Limpiar pantalla | "
+                                                        "F5: Refrescar dispositivos | "
+                                                        "F6: Traducción | "
+                                                        "F7: Puntuación | "
+                                                        "F8: Cambiar idioma (global)"),
+                            bg=_config_visual["fondo_ventana"],
+                            fg=_config_visual["color_boton_fg"],
+                            anchor="center")
+    _registrar_fuente_ui(label_atajos,
+                         tamaño_offset=-1)
+
+    label_atajos.pack(fill="x")
+
     texto = tk.Text(ventana,
                     font=(_config_visual["fuente_texto"],
                           _config_visual["tamaño_texto"]),
-                    wrap="word", state="disabled",
+                    wrap="word",
+                    state="disabled",
                     bg=_config_visual["fondo_texto"],
                     fg="white",
                     padx=15,
@@ -2699,6 +3312,55 @@ def construir_interfaz_principal():
     texto.mark_set("parcial_inicio", "end-1c")
     texto.mark_gravity("parcial_inicio", tk.LEFT)
 
+    frame_bienvenida = tk.Frame(texto,
+                                bg=_config_visual["fondo_texto"])
+    ruta_ami_lista = _ruta_asset("assets/ami_lista.png")
+
+    if os.path.exists(ruta_ami_lista):
+        try:
+            from PIL import Image, ImageTk
+
+            with Image.open(ruta_ami_lista) as img:
+                img = img.convert("RGBA")
+                img.thumbnail((180, 180),
+                Image.Resampling.LANCZOS)
+            foto = ImageTk.PhotoImage(img)
+
+            label_ami = tk.Label(frame_bienvenida,
+                                 image=foto,
+                                 bg=_config_visual["fondo_texto"],
+                                 bd=0)
+
+            label_ami.image = foto
+            label_ami.pack(pady=(0 ,15))
+
+        except Exception as e:
+            log.warning("No se pudo cargar ami_lista.png  %s", e)
+
+    label_bienvenida = tk.Label(frame_bienvenida,
+                                text="¡Ami está lista!",
+                                bg=_config_visual["fondo_texto"],
+                                fg=_config_visual["color_ingles"])
+
+    _registrar_fuente_ui(label_bienvenida,
+                         tamaño_offset=5,
+                         estilo="bold")
+
+    label_bienvenida.pack(pady=(0 , 10))
+
+    label_instrucciones = tk.Label(frame_bienvenida,
+                                   text=("Reproduce audio en el dispositivo\n"
+                                         "para comenzar a transcribir.\n"
+                                         "Presiona F8 para cambiar el idioma."),
+                                   bg=_config_visual["fondo_texto"],
+                                   fg=_config_visual["color_parcial"],
+                                   justify="center")
+
+    _registrar_fuente_ui(label_instrucciones,
+                         tamaño_offset=0)
+
+    label_instrucciones.pack()
+    mostrar_bienvenida()
     aplicar_tema_visual()
 
     btn_mostrar_flotante = tk.Button(ventana,
@@ -2718,7 +3380,7 @@ def construir_interfaz_principal():
     ventana.bind("<F5>", lambda e: refrescar_lista_dispositivos())
     ventana.bind("<F6>", alternar_traduccion_teclado)
     ventana.bind("<F7>", alternar_puntuacion_teclado)
-    ventana.bind("<F8>", lambda e: alternar_panel_superior()) 
+    registrar_atajo_global()
 
     ventana.after(0, refrescar_lista_dispositivos)
     ventana.after(TICK_PROCESAR_MS, procesar_audio)
@@ -2753,7 +3415,9 @@ def _cerrar_aplicacion():
                 break
 
         _executor.shutdown(wait=False, cancel_futures=True)
+        _executor_voxlingua.shutdown(wait=False, cancel_futures=False)
 
+        liberar_atajo_global()
         guardar_configuracion()
     except Exception as e:
         log.exception("Error durante el cierre: %s", e)
