@@ -1,27 +1,41 @@
-# Cambios de Terpi-Fork-J4three6
+# Terpi-Fork-J4three6 v1.2.0-j4three6.1
 
-Fork de Terpi v1.2 a partir del [commit 4a6e558](https://github.com/fizzyrox00-art/transcriptor-for-terps/commit/4a6e5586a88c47e2c75bb6c0aaa9c85d402de973).
+Registro acumulado de cambios desde [Terpi v1.2, commit 4a6e558](https://github.com/fizzyrox00-art/transcriptor-for-terps/commit/4a6e5586a88c47e2c75bb6c0aaa9c85d402de973). Esta versión reúne la personalización inicial y los ajustes posteriores al primer envío del fork.
 
-## Lectura y transcripción
+## Transcripción, turnos y traducción
 
-- Una marca de tiempo al inicio de cada intervención. Las traducciones aparecen sin hora y se quitaron los prefijos «Rep» y «Lep».
-- Los fragmentos de Vosk se acumulan en un mismo párrafo. El turno se cierra cuando Auto ID confirma un cambio de idioma o se cumple el tiempo de silencio. El control visible en la ventana principal admite de 1 a 30 segundos y empieza en 5.
-- La vista dividida pone la transcripción inglesa y su traducción al español en una columna, y la transcripción española y su traducción al inglés en la otra. Se puede intercambiar los lados y volver a la vista única.
-- El desplazamiento sigue la conversación al estar al fondo y conserva la posición si se sube a leer. Cada columna se desplaza de forma independiente.
-- El zoom del texto funciona con Ctrl + rueda. En Apariencia se pueden elegir por separado el fondo y el color de las letras seleccionadas.
-- La ventana principal sigue disponible mientras Ajustes está abierto. Al arrancar se muestran la transcripción y el control de silencio, con los demás controles plegados.
+- Los fragmentos de Vosk se acumulan en un párrafo continuo. Cada turno original lleva una sola marca de tiempo `HH:MM:SS`, tomada al comenzar la voz. Se retiraron los prefijos «Rep» y «Lep». La traducción aparece debajo del original, sin marca de tiempo, al cerrarse el turno.
+- Auto ID cierra el turno si confirma un cambio de idioma. El silencio también cierra el turno y funciona con Auto ID desactivado. El ajuste **Silencio para cerrar (s)** admite de 1 a 30 segundos, empieza en 5 y se guarda. Está dentro del bloque de controles plegables.
+- El cierre por silencio termina de procesar el audio pendiente y usa el mismo filtro que los resultados en vivo. El filtro descarta resultados de baja confianza y partículas aisladas como «the» o «el». Respuestas breves como «yes» y «sí» pasan el filtro, al igual que frases que contienen artículos.
+- Auto ID conserva hasta 8 segundos de audio del turno, incluidas unas décimas previas a la detección de voz cuando están disponibles. Una detección dudosa espera otra muestra de voz y el texto candidato queda oculto mientras se decide. Al confirmar el cambio, Terpi vuelve a decodificar el audio conservado para intentar recuperar las primeras palabras en el idioma correcto.
+- Auto ID distingue inglés y español. Dos hablantes que usan el mismo idioma se separan por la pausa. Una palabra aislada o un cambio sin una pausa detectable pueden seguir siendo ambiguos.
+- **Limpiar (F10)** borra ambos paneles, los turnos en curso y el audio que ya estaba en cola. F10 también funciona con los controles ocultos. Se conservó F2 como atajo anterior.
 
-## Corrección de texto y reconocimiento
+## Lectura, diseño y edición
 
-- Los párrafos terminados se pueden editar directamente en su sitio. El editor se abre al soltar el segundo clic si el puntero se mantuvo quieto. Mantener presionado el segundo clic y arrastrar conserva la selección por palabras.
-- Al hacer clic fuera se guarda el cambio y se vuelve a traducir el texto cuando Traducción está activada. Esc descarta la edición. Se conserva la hora inicial y se ignoran las traducciones pendientes de revisiones anteriores.
-- El reconocimiento en vivo y el cierre por silencio comparten el filtro de baja confianza y de partículas que aparecen aisladas, como «the».
-- Auto ID conserva hasta ocho segundos de audio de la intervención, incluidas unas décimas previas a la detección de voz cuando están disponibles. Con evidencia dudosa espera otra muestra de voz, oculta el borrador provisional y, si confirma un cambio, vuelve a decodificar el audio conservado en el idioma detectado.
-- El cambio automático distingue idiomas. Si ambos interlocutores hablan el mismo idioma, la separación de turnos depende del silencio. La traducción se prepara cuando se cierra el turno.
+- La vista dividida agrupa por idioma de origen. En un lado se ve el original en inglés con su traducción al español y en el otro el original en español con su traducción al inglés. **Intercambiar lados** mueve ambos pares. Se puede volver a la vista única y Terpi recuerda la disposición.
+- Los controles arrancan plegados. En modo normal, **Mostrar controles** vuelve a desplegarlos. Ajustes funciona en paralelo con la ventana principal y se puede regresar a una ventana de Ajustes que ya está abierta.
+- **Ctrl + rueda** cambia el tamaño del texto, al igual que el control de tamaño en Ajustes. **Alt + rueda** y **Ajustes → Tipografía → Interlineado** permiten ajustar el espacio entre renglones de 0 a 24 px. La separación vertical entre un original y su traducción es la misma que entre esa traducción y el siguiente original, incluso al cambiar de idioma.
+- **Ajustes → Apariencia → Colores de selección** permite cambiar por separado el fondo del resaltado y el color de las letras seleccionadas. Se aplica en ambos paneles, en el editor directo y en la vista previa. El tamaño, interlineado y colores se guardan.
+- El editor de párrafos terminados empezó como un diálogo y se reemplazó por edición directa. Se abre al soltar el segundo clic si el puntero permaneció quieto. Si se mantiene presionado ese segundo clic y se arrastra, sigue funcionando la selección por palabras. El menú contextual también abre la edición directa.
+- Al hacer clic fuera de un párrafo en edición, se guarda la corrección, se conserva su hora original y se vuelve a traducir si Traducción está activa. **Esc** descarta la edición. Las traducciones pendientes de revisiones anteriores se ignoran para que un resultado tardío no sobrescriba la corrección.
 
-## Arranque y distribución
+## Desplazamiento
 
-- El perfil Ligero de Vosk es el predeterminado para instalaciones nuevas. En Recursos se puede elegir Completo para el siguiente arranque. Terpi evita reinstalar un paquete Argos ya presente con la misma versión y prepara la primera traducción cuando se necesita.
-- El panel Recursos (F9) muestra CPU del proceso, RAM actual y máxima, hilos y tiempo de arranque. En una prueba local, la captura quedó lista en 12 s y usó 888 MiB, frente a 84 s y 8,7 GiB en la versión anterior. La medición compara el perfil Ligero y las optimizaciones de arranque con la versión anterior y sus modelos completos.
-- Los lanzadores de Windows usan un Python local y concentran configuración, modelos, cachés y temporales bajo la carpeta de instalación. El lanzador gráfico abre Terpi sin consola y el archivo CMD sirve para diagnosticar errores.
-- La transcripción y la traducción funcionan localmente. La [guía de instalación](INSTALAR-TERPI.md) identifica las dependencias y los modelos que se descargan aparte.
+- Cada panel sigue el texto nuevo si la vista está a **24 px o menos** del fondo. A partir de 25 px, conserva el punto de lectura hasta que el usuario vuelve a la zona de seguimiento. En vista dividida cada panel mantiene su propia posición.
+- Con un clic breve de la rueda, mover el ratón arriba o abajo desplaza el panel. Un clic izquierdo termina ese modo. Mantener presionada la rueda mientras se mueve el ratón desplaza al doble de velocidad y se detiene al soltarla.
+- **Re Pág** y **Av Pág** avanzan por páginas. **Inicio** y **Fin** llevan al principio y al final. Estos controles funcionan también con la barra de desplazamiento oculta.
+
+## Ventana sin bordes
+
+- **Mostrar controles → Sin bordes** o **F11** quitan el marco de Windows. El modo compacta los márgenes y oculta los títulos de idioma, las barras de desplazamiento y el botón flotante **Mostrar controles**, tanto en vista única como dividida.
+- El borde superior sirve para mover la ventana. Los laterales, el borde inferior y las esquinas inferiores sirven para redimensionarla. **Esc** o **F11** devuelven el marco. **Alt + F4** cierra la aplicación.
+- Terpi guarda el modo, el tamaño y la posición al cerrar, y los restaura al volver a abrir. El alto mínimo distribuido es **144 px** en ambos modos. Se puede personalizar mediante `ALTURA_MINIMA_VENTANA` en `terpi/Terpi.py`. Windows puede ampliar el tamaño al devolver su marco desde la altura mínima.
+
+## Arranque, recursos e instalación
+
+- **Ligero** es el perfil Vosk predeterminado en instalaciones nuevas. **Completo** conserva los modelos originales y se puede elegir para el siguiente arranque. Terpi evita reinstalar los paquetes Argos de la misma versión, prepara la primera traducción cuando se necesita y evita inicializar dos veces los reconocedores al abrir la captura.
+- **Recursos (F9)** muestra el tiempo de arranque, CPU del proceso, RAM actual, pico de RAM e hilos. En una prueba local, el tiempo hasta abrir la captura pasó de **84 a 12 s** y la RAM en ese punto de **8,7 GiB a 888 MiB**. La comparación incluye el cambio de modelos completos a ligeros y las optimizaciones de arranque.
+- Los lanzadores de Windows usan Python local con Tkinter y redirigen modelos instalados, ajustes, cachés y temporales a la carpeta de instalación. El lanzador gráfico abre Terpi sin consola y el archivo CMD permite ver errores. Se añadieron versiones de dependencias comprobadas y una guía para preparar los modelos.
+- Vosk transcribe localmente y Argos Translate traduce localmente. La preparación documentada usa el paquete español → inglés 1.0 porque el 1.9 devolvió texto repetido en la prueba. Silero detecta voz, VoxLingua clasifica el idioma y el puntuador utiliza su caché local.
+- El release incluye el código fuente y sus lanzadores de Windows. Python y los modelos se descargan aparte con la [guía de instalación](https://github.com/J4three6/Terpi-Fork-J4three6/blob/v1.2.0-j4three6.1/INSTALAR-TERPI.md).

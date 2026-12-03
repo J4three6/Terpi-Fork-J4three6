@@ -167,7 +167,7 @@ WM_HOTKEY =0x0312
 WM_QUIT = 0x0012
 MOD_NOREPEAT = 0x4000
 
-VERSION_TERPI = "1.1.0"
+VERSION_TERPI = "1.2.0-j4three6.1"
 LICENCIA_TERPI = "GPL-3.0"
 
 URL_GITHUB = "https://github.com/fizzyrox00-art/transcriptor-for-terps"
@@ -330,10 +330,13 @@ _config_visual = {
     "color_boton_fg": "white",
     "color_boton_active": "#3a3a3a",
     "geometria_ventana": "900x650+100+50",
+    "sin_bordes": False,
+    "rectangulo_sin_bordes": None,
     "vista_dividida": False,
     "español_a_la_izquierda": False,
     "perfil_vosk": "ligero",
     "silencio_turno_seg": 5,
+    "interlineado_px": None,
     "color_fondo_seleccion": None,
     "color_texto_seleccion": None,
     "deteccion_automatica_idioma": True,
@@ -409,6 +412,8 @@ btn_intercambiar = None
 btn_vista = None
 barra_vista = None
 var_tamaño_texto = None
+var_interlineado = None
+_desplazamiento = None
 ventana_recursos_ref = None
 _duracion_arranque = None
 _perfil_vosk_activo = ""
@@ -416,6 +421,11 @@ _proceso = psutil.Process()
 preview_widget = None
 label_fondo = None
 btn_mostrar_flotante = None
+btn_sin_bordes = None
+_marco_normal = None
+_controles_antes_de_sin_bordes = False
+_tiradores = []
+ALTURA_MINIMA_VENTANA = 144
 barra_rapida = None
 label_silencio = None
 var_silencio = None
@@ -911,8 +921,17 @@ def _panel_para_idioma(idioma):
 def _editar_panel(panel):
     seguir = panel.yview()[1] == 1.0
     if not seguir:
+        alto_texto = panel.tk.call(panel._w, "count", "-update", "-ypixels", "1.0", "end")
+        seguir = round((1.0 - panel.yview()[1]) * int(alto_texto)) <= 24
+    recorte = 0
+    if not seguir:
         panel.mark_set("lectura", panel.index("@0,0"))
         panel.mark_gravity("lectura", tk.LEFT)
+        linea = panel.dlineinfo("lectura")
+        if linea is not None:
+            borde = sum(panel.winfo_pixels(panel.cget(opcion))
+                        for opcion in ("pady", "borderwidth", "highlightthickness"))
+            recorte = max(0, borde - linea[1])
     panel.configure(state="normal")
     try:
         yield
@@ -922,6 +941,8 @@ def _editar_panel(panel):
             panel.see("end")
         else:
             panel.yview("lectura")
+            if recorte:
+                panel.yview_scroll(recorte, "pixels")
             panel.mark_unset("lectura")
 
 
@@ -952,7 +973,6 @@ def _insertar_entrada(panel, entrada):
     trad = _texto_traducido(entrada)
     estilo = "traduccion" if trad else "pendiente"
     panel.insert("end-1c", trad + "\n", (estilo, _marca_entrada(entrada, "traduccion")))
-    panel.insert("end-1c", "\n", ())
 
 
 def _actualizar_linea(panel, entrada, tipo, contenido, estilo):
@@ -1136,6 +1156,7 @@ def _abrir_editor(entrada, indice_clic=None):
                     fg=panel.tag_cget(entrada["etiqueta"], "foreground"),
                     insertbackground=panel.tag_cget(entrada["etiqueta"], "foreground"))
     aplicar_colores_seleccion(campo)
+    _aplicar_interlineado(campo)
     campo.insert("1.0", original)
     campo.edit_reset()
     campo.edit_modified(False)
@@ -1260,6 +1281,7 @@ def _menu_transcripcion(event):
 
 
 def _cerrar_edicion_al_pulsar_fuera(event):
+    _detener_desplazamiento()
     if _edicion is not None and event.widget is not _edicion["campo"]:
         _cerrar_edicion()
 
@@ -1573,16 +1595,25 @@ def corregir_idioma_automatico(nuevo_idioma):
 
 
 
-def limpiar_conversacion(event):
-    global _buffer_frase
+def limpiar_conversacion(event=None):
+    global _buffer_frase, _buffer_vad
     _cerrar_edicion(guardar=False)
     historial.clear()
     _buffer_frase = ""
     _reiniciar_turno()
+    _buffer_vad = np.array([], dtype=np.int16)
+    if _vad_silero is not None:
+        _vad_silero.reset()
+    for _ in range(audio_queue.qsize()):
+        try:
+            audio_queue.get_nowait()
+        except queue.Empty:
+            break
     for rec in _reconocedores.values():
         if rec is not None:
             rec.Reset()
     _renderizar_todo()
+    return "break"
 
 
 def alternar_traduccion_teclado(event=None):
@@ -2014,10 +2045,7 @@ def actualizar_preview_widget():
     tamaño = _config_visual["tamaño_texto"]
 
     estilo = "bold" if _config_visual["modo_tdah"] else "normal"
-    if _config_visual["modo_tdah"]:
-        preview_widget.configure(spacing1=6, spacing2=6, spacing3=12)
-    else:
-        preview_widget.configure(spacing1=0, spacing2=0, spacing3=0)
+    _aplicar_interlineado(preview_widget)
 
     col_ingles = _config_visual["color_ingles"]
     col_español = _config_visual["color_español"]
@@ -2086,6 +2114,8 @@ def aplicar_tema_visual():
     if barra_vista:
         barra_vista.configure(bg=_config_visual["fondo_ventana"])
     barra_rapida.configure(bg=_config_visual["fondo_ventana"])
+    for tirador in _tiradores:
+        tirador.configure(bg=_config_visual["fondo_ventana"])
     label_silencio.configure(bg=_config_visual["fondo_ventana"],
                              fg=_config_visual["color_boton_fg"])
     if label_atajos:
@@ -2104,7 +2134,7 @@ def aplicar_tema_visual():
     tamaño = _config_visual["tamaño_texto"]
 
     estilo_tdah = "bold" if _config_visual["modo_tdah"] else "normal"
-    espaciado = 6 if _config_visual["modo_tdah"] else 0
+    var_interlineado.set(_interlineado())
 
     col_ingles = _config_visual.get("color_ingles", "#a5d7f2")
     col_español = _config_visual.get("color_español", "#f2b27a")
@@ -2130,8 +2160,8 @@ def aplicar_tema_visual():
                          fg=_config_visual["color_boton_fg"])
     for panel in (texto, texto_español):
         with _editar_panel(panel):
-            panel.configure(bg=fondo_txt, font=(fuente_texto_actual, tamaño),
-                            spacing1=espaciado, spacing2=espaciado, spacing3=2 * espaciado)
+            panel.configure(bg=fondo_txt, font=(fuente_texto_actual, tamaño))
+            _aplicar_interlineado(panel)
             panel.tag_configure("ingles", font=(fuente_texto_actual, tamaño, estilo_tdah),
                                 foreground=col_ingles)
             panel.tag_configure("español", font=(fuente_texto_actual, tamaño, estilo_tdah),
@@ -2144,6 +2174,7 @@ def aplicar_tema_visual():
 
     if _edicion is not None:
         aplicar_colores_seleccion(_edicion["campo"])
+        _aplicar_interlineado(_edicion["campo"])
 
     if frame_bienvenida is not None:
         frame_bienvenida.configure(bg=fondo_txt)
@@ -2591,6 +2622,14 @@ def abrir_ventana_ajustes():
              length=400).pack(fill="x",
                               padx=40,
                               pady=5)
+
+    _label_ui(contenedor_tipo, "Interlineado (px)", tamaño_offset=0,
+              estilo="bold", bg="#121212", fg="white").pack(pady=(5, 0))
+    tk.Scale(contenedor_tipo, from_=0, to=24, orient="horizontal",
+             variable=var_interlineado, bg="#121212", fg="white",
+             highlightthickness=0, troughcolor="#2A2A2A", length=400,
+             command=lambda valor: establecer_interlineado(int(float(valor)))).pack(
+                 fill="x", padx=40, pady=(0, 5))
 
     ttk.Separator(contenedor_tipo, orient="horizontal").pack(fill="x",
                                                              padx=20,
@@ -3365,7 +3404,10 @@ def ocultar_panel_superior():
     frame_panel_superior.pack_forget()
     label_estado.pack_forget()
     frame_panel_inferior.pack_forget()
-    btn_mostrar_flotante.pack(side="right", padx=(12, 0))
+    btn_mostrar_flotante.pack_forget()
+    if _marco_normal is None:
+        btn_mostrar_flotante.pack(anchor="e", padx=20, pady=(5, 0),
+                                  before=zona_transcripcion)
 
 
 def mostrar_panel_superior():
@@ -3462,6 +3504,263 @@ def _zoom_con_rueda(event):
     return "break"
 
 
+def _interlineado():
+    valor = _config_visual["interlineado_px"]
+    return valor if valor is not None else (6 if _config_visual["modo_tdah"] else 4)
+
+
+def _aplicar_interlineado(panel):
+    espacio = _interlineado()
+    panel.configure(spacing1=0, spacing2=espacio, spacing3=espacio)
+
+
+def establecer_interlineado(valor):
+    valor = max(0, min(24, valor))
+    if valor != _interlineado():
+        _config_visual["interlineado_px"] = valor
+        aplicar_tema_visual()
+
+
+def _interlineado_con_rueda(event):
+    if event.delta:
+        pasos = max(1, abs(event.delta) // 120)
+        establecer_interlineado(_interlineado() + (pasos if event.delta > 0 else -pasos))
+    return "break"
+
+
+def _detener_desplazamiento():
+    global _desplazamiento
+    if _desplazamiento is not None:
+        estado, _desplazamiento = _desplazamiento, None
+        estado["panel"].after_cancel(estado["tarea"])
+        estado["panel"].configure(cursor=estado["cursor"])
+
+
+def _paso_desplazamiento(distancia, sostenido):
+    exceso = max(0, abs(distancia) - 8)
+    paso = min(72, (exceso + 3) // 4)
+    return (paso if distancia >= 0 else -paso) * (2 if sostenido else 1)
+
+
+def _iniciar_desplazamiento(event):
+    global _desplazamiento
+    if _desplazamiento is not None:
+        _detener_desplazamiento()
+        return "break"
+    panel = event.widget
+    panel.focus_set()
+    estado = {"panel": panel, "origen": event.y_root, "sostenido": True,
+              "arrastrado": False, "cursor": panel.cget("cursor")}
+    _desplazamiento = estado
+    panel.configure(cursor="sb_v_double_arrow")
+
+    def avanzar():
+        estado["tarea"] = panel.after(25, avanzar)
+        if not panel.winfo_ismapped():
+            _detener_desplazamiento()
+            return
+        distancia = panel.winfo_pointery() - estado["origen"]
+        paso = _paso_desplazamiento(distancia, estado["sostenido"])
+        if paso:
+            if estado["sostenido"]:
+                estado["arrastrado"] = True
+            panel.yview_scroll(paso, "pixels")
+
+    estado["tarea"] = panel.after(25, avanzar)
+    return "break"
+
+
+def _mover_con_rueda_presionada(event):
+    estado = _desplazamiento
+    if estado is not None and estado["panel"] is event.widget and estado["sostenido"]:
+        if abs(event.y_root - estado["origen"]) > 8:
+            estado["arrastrado"] = True
+    return "break"
+
+
+def _soltar_rueda(event):
+    estado = _desplazamiento
+    if estado is not None and estado["panel"] is event.widget and estado["sostenido"]:
+        if estado["arrastrado"] or abs(event.y_root - estado["origen"]) > 8:
+            _detener_desplazamiento()
+        else:
+            estado["sostenido"] = False
+    return "break"
+
+
+def _desplazar_con_tecla(event):
+    if event.widget in _paneles_activos():
+        panel = event.widget
+    elif isinstance(event.widget, (tk.Text, tk.Entry, tk.Scale, ttk.Entry)):
+        return
+    else:
+        panel = _panel_para_idioma(IDIOMA)
+    _detener_desplazamiento()
+    if event.keysym in ("Home", "End"):
+        panel.yview_moveto(0 if event.keysym == "Home" else 1)
+    else:
+        panel.yview_scroll(-1 if event.keysym == "Prior" else 1, "pages")
+    return "break"
+
+
+def _api_marco():
+    api = ctypes.WinDLL("user32", use_last_error=True)
+    api.GetAncestor.argtypes = (wintypes.HWND, wintypes.UINT)
+    api.GetAncestor.restype = wintypes.HWND
+    api.GetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int)
+    api.GetWindowLongW.restype = ctypes.c_long
+    api.SetWindowLongW.argtypes = (wintypes.HWND, ctypes.c_int, ctypes.c_long)
+    api.SetWindowLongW.restype = ctypes.c_long
+    api.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    api.GetClientRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    api.MonitorFromRect.argtypes = (ctypes.POINTER(wintypes.RECT), wintypes.DWORD)
+    api.MonitorFromRect.restype = wintypes.HMONITOR
+    api.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                 ctypes.c_int, ctypes.c_int, wintypes.UINT)
+    return api, api.GetAncestor(ventana.winfo_id(), 2)  # GA_ROOT
+
+
+def _rectangulo_marco(api, hwnd):
+    rect = wintypes.RECT()
+    if not api.GetWindowRect(hwnd, ctypes.byref(rect)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return rect
+
+
+def _ajustar_altura_minima(api, hwnd):
+    exterior = _rectangulo_marco(api, hwnd)
+    interior = wintypes.RECT()
+    if not api.GetClientRect(hwnd, ctypes.byref(interior)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    altura_marco = exterior.bottom - exterior.top - (interior.bottom - interior.top)
+    ventana.minsize(ventana.minsize()[0], max(1, ALTURA_MINIMA_VENTANA - altura_marco))
+
+
+def _colocar_marco(api, hwnd, rect, flags=0x14):
+    if not api.SetWindowPos(hwnd, None, rect.left, rect.top, rect.right - rect.left,
+                            max(ALTURA_MINIMA_VENTANA, rect.bottom - rect.top), flags):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _guardar_estado_ventana():
+    _config_visual["sin_bordes"] = _marco_normal is not None
+    if _marco_normal is None:
+        _config_visual["geometria_ventana"] = ventana.geometry()
+    else:
+        api, hwnd, _ = _marco_normal
+        rect = _rectangulo_marco(api, hwnd)
+        _config_visual["rectangulo_sin_bordes"] = [rect.left, rect.top, rect.right, rect.bottom]
+
+
+def _restaurar_marco_guardado():
+    api, hwnd = _api_marco()
+    _ajustar_altura_minima(api, hwnd)
+    if _config_visual["sin_bordes"]:
+        guardado = _config_visual["rectangulo_sin_bordes"]
+        alternar_sin_bordes()
+        if (isinstance(guardado, list) and len(guardado) == 4
+                and all(type(valor) is int for valor in guardado)):
+            rect = wintypes.RECT(*guardado)
+            if rect.right > rect.left and rect.bottom > rect.top and api.MonitorFromRect(ctypes.byref(rect), 0):
+                _colocar_marco(api, hwnd, rect)
+        _guardar_estado_ventana()
+        guardar_configuracion()
+
+
+def _cambiar_estilo_marco(api, hwnd, estilo):
+    rect = _rectangulo_marco(api, hwnd)
+    ctypes.set_last_error(0)
+    if not api.SetWindowLongW(hwnd, -16, estilo) and ctypes.get_last_error():  # GWL_STYLE
+        raise ctypes.WinError(ctypes.get_last_error())
+    _colocar_marco(api, hwnd, rect, flags=0x34)
+    _ajustar_altura_minima(api, hwnd)
+    _colocar_marco(api, hwnd, rect)
+
+
+def _crear_tirador(api, hwnd, borde, cursor, **posicion):
+    tirador = tk.Frame(ventana, cursor=cursor, bg=_config_visual["fondo_ventana"])
+    arrastre = None
+
+    def iniciar(event):
+        nonlocal arrastre
+        rect = _rectangulo_marco(api, hwnd)
+        arrastre = rect, event.x_root, event.y_root
+
+    def mover(event):
+        if arrastre is None:
+            return
+        rect, x, y = arrastre
+        dx, dy = event.x_root - x, event.y_root - y
+        izquierda, arriba, derecha, abajo = rect.left, rect.top, rect.right, rect.bottom
+        if borde == "mover":
+            izquierda, derecha = izquierda + dx, derecha + dx
+            arriba, abajo = arriba + dy, abajo + dy
+        else:
+            minimo_ancho = ventana.minsize()[0]
+            if "i" in borde:
+                izquierda = min(izquierda + dx, derecha - max(280, minimo_ancho))
+            if "d" in borde:
+                derecha = max(derecha + dx, izquierda + max(280, minimo_ancho))
+            if "b" in borde:
+                abajo = max(abajo + dy, arriba + ALTURA_MINIMA_VENTANA)
+        api.SetWindowPos(hwnd, None, izquierda, arriba, derecha - izquierda, abajo - arriba, 0x14)
+
+    def soltar(event):
+        nonlocal arrastre
+        arrastre = None
+
+    tirador.bind("<ButtonPress-1>", iniciar)
+    tirador.bind("<B1-Motion>", mover)
+    tirador.bind("<ButtonRelease-1>", soltar)
+    tirador.place(**posicion)
+    _tiradores.append(tirador)
+
+
+def alternar_sin_bordes(event=None):
+    global _marco_normal, _controles_antes_de_sin_bordes
+    _cerrar_edicion()
+    _detener_desplazamiento()
+    if _marco_normal is None:
+        if ventana.state() == "zoomed":
+            ventana.state("normal")
+            ventana.update_idletasks()
+        api, hwnd = _api_marco()
+        estilo = api.GetWindowLongW(hwnd, -16)
+        _cambiar_estilo_marco(api, hwnd, estilo & ~0xC40000)  # WS_CAPTION | WS_THICKFRAME
+        _marco_normal = api, hwnd, estilo
+        _controles_antes_de_sin_bordes = bool(frame_panel_superior.winfo_manager())
+        btn_mostrar_flotante.pack_forget()
+        ocultar_panel_superior()
+        zona_transcripcion.pack_configure(padx=5, pady=5)
+        _crear_tirador(api, hwnd, "mover", "fleur", x=0, y=0, relwidth=1, height=5)
+        _crear_tirador(api, hwnd, "i", "sb_h_double_arrow", x=0, y=5, width=5, relheight=1, height=-10)
+        _crear_tirador(api, hwnd, "d", "sb_h_double_arrow", relx=1, x=-5, y=5,
+                      width=5, relheight=1, height=-10)
+        _crear_tirador(api, hwnd, "b", "sb_v_double_arrow", x=0, rely=1, y=-5, relwidth=1, height=5)
+        _crear_tirador(api, hwnd, "ib", "size_ne_sw", x=0, rely=1, y=-7, width=7, height=7)
+        _crear_tirador(api, hwnd, "db", "size_nw_se", relx=1, x=-7, rely=1, y=-7, width=7, height=7)
+    else:
+        _cambiar_estilo_marco(*_marco_normal)
+        _marco_normal = None
+        for tirador in _tiradores:
+            tirador.destroy()
+        _tiradores.clear()
+        zona_transcripcion.pack_configure(padx=20, pady=(5, 15))
+        if _controles_antes_de_sin_bordes:
+            mostrar_panel_superior()
+        else:
+            ocultar_panel_superior()
+    _distribuir_paneles()
+    _guardar_estado_ventana()
+    guardar_configuracion()
+    return "break"
+
+
+def _salir_sin_bordes(event=None):
+    if _marco_normal is not None:
+        return alternar_sin_bordes()
+
+
 def _crear_panel_transcripcion():
     panel = tk.Frame(zona_transcripcion)
     titulo = tk.Label(panel, anchor="w", padx=12)
@@ -3469,6 +3768,7 @@ def _crear_panel_transcripcion():
     transcripcion = tk.Text(panel, wrap="word", state="disabled", fg="white",
                              padx=15, pady=10, width=1, height=1)
     barra = tk.Scrollbar(panel, command=transcripcion.yview)
+    transcripcion.barra_desplazamiento = barra
     transcripcion.configure(yscrollcommand=barra.set)
     barra.pack(side="right", fill="y")
     transcripcion.pack(fill="both", expand=True)
@@ -3478,6 +3778,12 @@ def _crear_panel_transcripcion():
     transcripcion.tag_configure("original_en_edicion", elide=True)
     _enlazar_edicion_por_doble_clic(transcripcion)
     transcripcion.bind("<Control-MouseWheel>", _zoom_con_rueda)
+    transcripcion.bind("<Alt-MouseWheel>", _interlineado_con_rueda)
+    transcripcion.bind("<ButtonPress-2>", _iniciar_desplazamiento)
+    transcripcion.bind("<B2-Motion>", _mover_con_rueda_presionada)
+    transcripcion.bind("<ButtonRelease-2>", _soltar_rueda)
+    for tecla in ("Prior", "Next", "Home", "End"):
+        transcripcion.bind(f"<{tecla}>", _desplazar_con_tecla)
     menu = tk.Menu(transcripcion, tearoff=False)
     transcripcion.menu_transcripcion = menu
     menu.add_command(label="Editar transcripción…", command=lambda: _abrir_editor(menu.entrada))
@@ -3487,16 +3793,30 @@ def _crear_panel_transcripcion():
 
 def _distribuir_paneles():
     dividido = _config_visual["vista_dividida"]
+    compacto = _marco_normal is not None
+    btn_sin_bordes.config(text="Mostrar bordes (F11)" if compacto else "Sin bordes (F11)")
+    for panel, titulo in ((texto, titulo_panel_primario), (texto_español, titulo_panel_español)):
+        barra = panel.barra_desplazamiento
+        if compacto:
+            titulo.pack_forget()
+            barra.pack_forget()
+            panel.configure(padx=4, pady=3, borderwidth=0, highlightthickness=0)
+        else:
+            barra.pack(side="right", fill="y", before=panel)
+            panel.configure(padx=15, pady=10,
+                            borderwidth=panel.configure("borderwidth")[3],
+                            highlightthickness=panel.configure("highlightthickness")[3])
+            if dividido:
+                titulo.pack(fill="x", before=panel)
+    margen = 1 if compacto else 4
     español_izquierda = dividido and _config_visual["español_a_la_izquierda"]
     zona_transcripcion.columnconfigure(1, weight=int(dividido), uniform="idiomas" if dividido else "")
     zona_transcripcion.columnconfigure(0, weight=1, uniform="idiomas" if dividido else "")
     panel_primario.grid(row=0, column=int(español_izquierda), sticky="nsew",
-                        padx=(4, 0) if español_izquierda else (0, 4 if dividido else 0))
+                        padx=(margen, 0) if español_izquierda else (0, margen if dividido else 0))
     if dividido:
-        titulo_panel_primario.pack(fill="x", before=texto)
-        titulo_panel_español.pack(fill="x", before=texto_español)
         panel_español.grid(row=0, column=int(not español_izquierda), sticky="nsew",
-                           padx=(0, 4) if español_izquierda else (4, 0))
+                           padx=(0, margen) if español_izquierda else (margen, 0))
     else:
         titulo_panel_primario.pack_forget()
         panel_español.grid_remove()
@@ -3580,8 +3900,9 @@ def construir_interfaz_principal():
     global titulo_panel_primario, titulo_panel_español
     global barra_rapida, label_silencio, var_silencio
     global btn_vista, btn_intercambiar, barra_vista, var_tamaño_texto, _duracion_arranque
+    global var_interlineado
     global frame_fuente_ref, frame_toggles_ref, frame_panel_superior
-    global btn_mostrar_flotante
+    global btn_mostrar_flotante, btn_sin_bordes
     global frame_panel_inferior, label_atajos
     global frame_bienvenida
     global label_bienvenida, label_instrucciones
@@ -3732,7 +4053,8 @@ def construir_interfaz_principal():
                                   command=intercambiar_paneles, relief="flat")
     btn_recursos = tk.Button(barra_vista, text="Recursos (F9)", command=abrir_recursos,
                               relief="flat")
-    for boton in (btn_vista, btn_intercambiar, btn_recursos):
+    btn_sin_bordes = tk.Button(barra_vista, command=alternar_sin_bordes, relief="flat")
+    for boton in (btn_vista, btn_intercambiar, btn_recursos, btn_sin_bordes):
         _registrar_fuente_ui(boton, tamaño_offset=-1)
         boton.pack(side="left", padx=(0, 7))
 
@@ -3750,7 +4072,7 @@ def construir_interfaz_principal():
         fill="x",
         padx=20,
         pady=(0, 8))
-    label_atajos = tk.Label(frame_panel_inferior, text=("F2: Limpiar pantalla | "
+    label_atajos = tk.Label(frame_panel_inferior, text=("F10: Limpiar pantalla | "
                                                         "F5: Refrescar dispositivos | "
                                                         "F6: Traducción | "
                                                         "F7: Puntuación | "
@@ -3765,6 +4087,7 @@ def construir_interfaz_principal():
     label_atajos.pack(fill="x")
 
     var_tamaño_texto = tk.IntVar(value=_config_visual["tamaño_texto"])
+    var_interlineado = tk.IntVar(value=_interlineado())
     zona_transcripcion = tk.Frame(ventana)
     zona_transcripcion.pack(fill="both", expand=True, padx=20, pady=(5, 15))
     zona_transcripcion.rowconfigure(0, weight=1)
@@ -3825,8 +4148,8 @@ def construir_interfaz_principal():
     label_instrucciones.pack()
     mostrar_bienvenida()
 
-    barra_rapida = tk.Frame(ventana)
-    barra_rapida.pack(fill="x", padx=20, pady=(5, 0), before=zona_transcripcion)
+    barra_rapida = tk.Frame(frame_panel_superior)
+    barra_rapida.pack(fill="x", padx=20, pady=(0, 5))
     var_silencio = tk.IntVar(value=_config_visual["silencio_turno_seg"])
     label_silencio = tk.Label(barra_rapida, text="Silencio para cerrar (s)")
     _registrar_fuente_ui(label_silencio, tamaño_offset=-2)
@@ -3840,7 +4163,11 @@ def construir_interfaz_principal():
                                     state="readonly", textvariable=var_silencio,
                                     command=ajustar_silencio)
     selector_silencio.pack(side="left")
-    btn_mostrar_flotante = tk.Button(barra_rapida,
+    btn_limpiar = tk.Button(barra_rapida, text="Limpiar (F10)", relief="flat",
+                            command=limpiar_conversacion)
+    _registrar_fuente_ui(btn_limpiar, tamaño_offset=-1)
+    btn_limpiar.pack(side="left", padx=(12, 0))
+    btn_mostrar_flotante = tk.Button(ventana,
                                      text="Mostrar controles",
                                      bg="#2A2A2A",
                                      fg="white",
@@ -3848,6 +4175,7 @@ def construir_interfaz_principal():
                                      command=mostrar_panel_superior)
     _registrar_fuente_ui(btn_mostrar_flotante, tamaño_offset=-2)
     ocultar_panel_superior()
+    _restaurar_marco_guardado()
     aplicar_tema_visual()
     _duracion_arranque = time.perf_counter() - _inicio_arranque
     log.info("Interfaz lista en %.2f s (%s).", _duracion_arranque, _perfil_vosk_activo)
@@ -3856,6 +4184,11 @@ def construir_interfaz_principal():
     btn_reiniciar.config(command=refrescar_lista_dispositivos)
 
     ventana.bind("<ButtonPress-1>", _cerrar_edicion_al_pulsar_fuera, add="+")
+    ventana.bind("<F10>", limpiar_conversacion)
+    ventana.bind("<F11>", alternar_sin_bordes)
+    ventana.bind("<Escape>", _salir_sin_bordes)
+    for tecla in ("Prior", "Next", "Home", "End"):
+        ventana.bind(f"<{tecla}>", _desplazar_con_tecla)
     atajos = {
         "<space>": cambiar_idioma,
         "<F2>": limpiar_conversacion,
@@ -3867,7 +4200,7 @@ def construir_interfaz_principal():
 
     def ejecutar_atajo(event, accion):
         if _edicion is None or event.widget is not _edicion["campo"]:
-            accion(event)
+            return accion(event)
 
     for secuencia, accion in atajos.items():
         ventana.bind(secuencia, lambda event, accion=accion: ejecutar_atajo(event, accion))
@@ -3887,7 +4220,7 @@ def _cerrar_aplicacion():
     log.info("Cerrando Terpi...")
     try:
         try:
-            _config_visual["geometria_ventana"] = ventana.geometry()
+            _guardar_estado_ventana()
         except Exception as e:
             log.warning("No se pudo leer la geometría: %s", e)
 
