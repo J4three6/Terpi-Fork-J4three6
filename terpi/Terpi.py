@@ -18,6 +18,7 @@ import numpy as np
 import pyaudiowpatch as pyaudio
 import tkinter.font as tkfont
 from collections import deque
+from colorsys import hls_to_rgb, rgb_to_hls
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -167,7 +168,7 @@ WM_HOTKEY =0x0312
 WM_QUIT = 0x0012
 MOD_NOREPEAT = 0x4000
 
-VERSION_TERPI = "1.2.0-j4three6.2"
+VERSION_TERPI = "1.2.0-j4three6.3"
 LICENCIA_TERPI = "GPL-3.0"
 
 URL_GITHUB = "https://github.com/fizzyrox00-art/transcriptor-for-terps"
@@ -339,6 +340,7 @@ _config_visual = {
     "perfil_vosk": "ligero",
     "silencio_turno_seg": 5,
     "interlineado_px": None,
+    "colores_por_bloque": False,
     "color_fondo_seleccion": None,
     "color_texto_seleccion": None,
     "deteccion_automatica_idioma": True,
@@ -611,6 +613,7 @@ _puntuador = None
 RUTAS_MODELOS = {"ESPAÑOL": MODELO_ES, "INGLÉS": MODELO_EN}
 _traducciones = {}
 historial = []
+_bloques_por_idioma = {}
 _edicion = None
 _buffer_frase = ""
 _inicio_turno = None
@@ -999,15 +1002,21 @@ def _marca_entrada(entrada, tipo):
     return f"{tipo}_{id(entrada)}"
 
 
+def _tag_bloque(entrada, tipo):
+    return f"tono_{entrada['etiqueta']}_{tipo}_{entrada['bloque']}"
+
+
 def _insertar_entrada(panel, entrada):
     idioma = entrada["idioma_origen"]
     if panel is _panel_para_idioma(idioma):
         panel.insert("end-1c", _texto_original(entrada) + "\n",
-                     (entrada["etiqueta"], _marca_entrada(entrada, "original")))
+                     (entrada["etiqueta"], _marca_entrada(entrada, "original"),
+                      _tag_bloque(entrada, "original")))
     if panel is _panel_traduccion(idioma):
         trad = _texto_traducido(entrada)
         estilo = "traduccion" if trad else "pendiente"
-        panel.insert("end-1c", trad + "\n", (estilo, _marca_entrada(entrada, "traduccion")))
+        panel.insert("end-1c", trad + "\n",
+                     (estilo, _marca_entrada(entrada, "traduccion"), _tag_bloque(entrada, "traduccion")))
 
 
 def _actualizar_linea(panel, entrada, tipo, contenido, estilo):
@@ -1021,7 +1030,7 @@ def _actualizar_linea(panel, entrada, tipo, contenido, estilo):
     for formato in ("pendiente", "traduccion"):
         panel.tag_remove(formato, inicio, f"{inicio}+1c")
     panel.tag_add(estilo, inicio, f"{inicio}+1c")
-    panel.insert(inicio, contenido, (estilo, marca))
+    panel.insert(inicio, contenido, (estilo, marca, _tag_bloque(entrada, tipo)))
 
 
 def _renderizar_todo():
@@ -1066,7 +1075,10 @@ def actualizar_texto_parcial():
 
 def mostrar_final(contenido, inicio=None):
     etiqueta = _etiqueta_idioma(IDIOMA)
+    bloque = _bloques_por_idioma.get(IDIOMA, 0)
+    _bloques_por_idioma[IDIOMA] = (bloque + 1) % 3
     entrada = {
+        "bloque": bloque,
         "original": contenido,
         "etiqueta": etiqueta,
         "hora": (inicio or datetime.now()).strftime("%H:%M:%S"),
@@ -1196,6 +1208,7 @@ def _abrir_editor(entrada, indice_clic=None):
     _aplicar_interlineado(campo)
     campo.insert("1.0", original)
     campo.edit_reset()
+    campo.bind("<Button-3>", _copiar_seleccion)
     campo.edit_modified(False)
 
     if indice_clic is not None:
@@ -1305,16 +1318,15 @@ def _enlazar_edicion_por_doble_clic(panel):
     panel.bind("<ButtonRelease-1>", soltar)
 
 
-def _menu_transcripcion(event):
-    entrada, _ = _entrada_al_pulsar(event)
-    if entrada is not None:
-        menu = event.widget.menu_transcripcion
-        menu.entrada = entrada
-        try:
-            menu.tk_popup(event.x_root, event.y_root)
-        finally:
-            menu.grab_release()
-        return "break"
+def _copiar_seleccion(event):
+    panel = event.widget
+    rango = panel.tag_ranges("sel")
+    if rango:
+        # Los saltos reservados para traducciones pendientes están ocultos.
+        contenido = panel.tk.call(panel._w, "get", "-displaychars", *rango)
+        panel.clipboard_clear()
+        panel.clipboard_append(contenido)
+    return "break"
 
 
 def _cerrar_edicion_al_pulsar_fuera(event):
@@ -1636,6 +1648,7 @@ def limpiar_conversacion(event=None):
     global _buffer_frase, _buffer_vad
     _cerrar_edicion(guardar=False)
     historial.clear()
+    _bloques_por_idioma.clear()
     _buffer_frase = ""
     _reiniciar_turno()
     _buffer_vad = np.array([], dtype=np.int16)
@@ -2130,6 +2143,14 @@ def actualizar_preview_widget():
     preview_widget.config(state="disabled")
 
 
+def _tonos_bloque(widget, color, giro=0):
+    tono, luz, saturacion = rgb_to_hls(*(v / 65535 for v in widget.winfo_rgb(color)))
+    luz = max(0.09, min(0.91, luz))
+    for delta in (0, 0.075, -0.075):
+        rgb = hls_to_rgb((tono + giro / 360) % 1, luz + delta, saturacion)
+        yield "#" + "".join(f"{round(c * 255):02x}" for c in rgb)
+
+
 def aplicar_tema_visual():
     global _config_visual
 
@@ -2192,9 +2213,17 @@ def aplicar_tema_visual():
 
     estilo_trad = "normal" if _config_visual["modo_tdah"] else "italic"
     zona_transcripcion.configure(bg=_config_visual["fondo_ventana"])
+    modo_bloques = _config_visual["colores_por_bloque"]
+    paletas = {}
+    for idioma, color in (("ingles", col_ingles), ("español", col_español)):
+        paletas[idioma, "original"] = tuple(_tonos_bloque(ventana, color))
+        paletas[idioma, "traduccion"] = tuple(_tonos_bloque(ventana, color, giro=28))
     for _, titulo, _ in _cuadros.values():
         titulo.configure(bg=_config_visual["fondo_ventana"],
                          fg=_config_visual["color_boton_fg"])
+    if modo_bloques:
+        _cuadros["en-es"][1].configure(fg=paletas["ingles", "traduccion"][0])
+        _cuadros["es-en"][1].configure(fg=paletas["español", "traduccion"][0])
     for _, _, panel in _cuadros.values():
         with _editar_panel(panel):
             panel.configure(bg=fondo_txt, font=(fuente_texto_actual, tamaño))
@@ -2207,6 +2236,11 @@ def aplicar_tema_visual():
                                 foreground=col_trad)
             panel.tag_configure("parcial", font=(fuente_texto_actual, tamaño, "italic"),
                                 foreground=col_parcial)
+            for (idioma, tipo), tonos in paletas.items():
+                for indice, color in enumerate(tonos):
+                    tag = f"tono_{idioma}_{tipo}_{indice}"
+                    panel.tag_configure(tag, foreground=color if modo_bloques else "")
+                    panel.tag_raise(tag)
             aplicar_colores_seleccion(panel)
 
     if _edicion is not None:
@@ -2618,6 +2652,19 @@ def abrir_ventana_ajustes():
                           elegir_color_seleccion(c, o, e))
         _registrar_fuente_ui(boton, tamaño_offset=-1)
         boton.pack(pady=3)
+
+    var_colores_por_bloque = tk.BooleanVar(value=_config_visual["colores_por_bloque"])
+
+    def cambiar_colores_por_bloque():
+        _config_visual["colores_por_bloque"] = var_colores_por_bloque.get()
+        aplicar_tema_visual()
+
+    chk_bloques = tk.Checkbutton(col_der, text="Colores por bloque",
+                                 variable=var_colores_por_bloque, command=cambiar_colores_por_bloque,
+                                 bg="#121212", fg="white", selectcolor="#2A2A2A",
+                                 activebackground="#121212", activeforeground="white")
+    _registrar_fuente_ui(chk_bloques, tamaño_offset=-1)
+    chk_bloques.pack(pady=(10, 0))
 
     actualizar_preview_widget()
 
@@ -3822,10 +3869,7 @@ def _crear_panel_transcripcion(clave):
     transcripcion.bind("<ButtonRelease-2>", _soltar_rueda)
     for tecla in ("Prior", "Next", "Home", "End"):
         transcripcion.bind(f"<{tecla}>", _desplazar_con_tecla)
-    menu = tk.Menu(transcripcion, tearoff=False)
-    transcripcion.menu_transcripcion = menu
-    menu.add_command(label="Editar transcripción…", command=lambda: _abrir_editor(menu.entrada))
-    transcripcion.bind("<Button-3>", _menu_transcripcion)
+    transcripcion.bind("<Button-3>", _copiar_seleccion)
     for widget in (panel, titulo, transcripcion, barra):
         widget.bind("<Control-ButtonPress-1>",
                     lambda event: _iniciar_arrastre_cuadro(event, clave), add="+")

@@ -1,5 +1,18 @@
 # Cambios de Terpi-Fork-J4three6
 
+## v1.2.0-j4three6.3
+
+### Colores por bloque
+
+- El nuevo ajuste **Ajustes → Apariencia → Colores por bloque** alterna entre tres tonos cercanos al color de cada idioma para distinguir párrafos consecutivos.
+- La secuencia avanza por separado en inglés y en español. Cada traducción usa el tono correspondiente de una paleta análoga al color del original. En **Vistas separadas**, ese color también identifica el encabezado del cuadro de traducción.
+- El modo se puede activar o desactivar en el momento y se guarda para el próximo arranque. El color de la selección conserva prioridad sobre los tonos del texto.
+
+### Copia directa
+
+- El **clic derecho** copia el texto seleccionado directamente al portapapeles. Si no hay selección, el portapapeles queda intacto.
+- Se retiró el menú contextual de edición. El **doble clic inmóvil** sigue abriendo el editor directamente sobre el párrafo.
+
 ## v1.2.0-j4three6.2
 
 ### Vistas y atajos
