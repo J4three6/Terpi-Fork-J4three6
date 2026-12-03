@@ -10,7 +10,18 @@ dist/
 
 vosk-model-es-0.42/
 vosk-model-en-us-0.22/
+vosk-model-small-es-0.42/
+vosk-model-small-en-us-0.15/
 translate models/
+/terpi/assets/voice recon models/
+
+/runtime/
+/datos/
+/cache/
+/tmp/
+/downloads/
+/backups/
+*.lnk
 
 .DS_Store
 Thumbs.db

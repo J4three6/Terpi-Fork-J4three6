@@ -1,3 +1,13 @@
+# Terpi-Fork-J4three6
+
+Fork de Terpi v1.2 basado en el [commit 4a6e558](https://github.com/fizzyrox00-art/transcriptor-for-terps/commit/4a6e5586a88c47e2c75bb6c0aaa9c85d402de973).
+
+- [Instalación para Windows](INSTALAR-TERPI.md)
+- [Lista completa de cambios del fork](CAMBIOS-DEL-FORK.md)
+
+---
+
+
 # transcriptor-for-terps
 Es una herramienta para interpretes OPI/VRI que, con audio en vivo de tu dispositivo, transcribe (speech-to-text) y traduce en tiempo real.
 
